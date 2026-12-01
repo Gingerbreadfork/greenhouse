@@ -77,15 +77,15 @@
     <ul class="paths">
       <li>
         <span class="what">Settings and tracker packs</span>
-        <span class="mono">~/.config/greenhouse/settings.json</span>
+        <span class="mono" title={store.settingsFile}><bdi dir="ltr">{store.settingsFile || '—'}</bdi></span>
       </li>
       <li>
         <span class="what">Session state and torrent files</span>
-        <span class="mono">~/.local/share/greenhouse/</span>
+        <span class="mono" title={store.dataDir}><bdi dir="ltr">{store.dataDir || '—'}</bdi></span>
       </li>
       <li>
         <span class="what">Downloads</span>
-        <span class="mono">{store.settings?.download_dir ?? '—'}</span>
+        <span class="mono" title={store.settings?.download_dir}><bdi dir="ltr">{store.settings?.download_dir ?? '—'}</bdi></span>
       </li>
     </ul>
   </section>
@@ -236,13 +236,18 @@
   .paths .what { text-align: left; flex: none; }
 
   .paths .mono {
+    min-width: 0;
     font-size: 11px;
     color: var(--ink-dim);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     user-select: text;
+    /* rtl clips the start of a long path; the bdi keeps the text itself ltr */
+    direction: rtl;
   }
+
+  .paths bdi { unicode-bidi: isolate; }
 
   .footnote {
     margin: 18px 0 0;

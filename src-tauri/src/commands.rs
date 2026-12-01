@@ -182,6 +182,9 @@ pub struct Bootstrap {
     pub settings_problem: Option<String>,
     /// Whether Greenhouse updates itself, rather than a store updating it.
     pub self_updates: bool,
+    pub settings_file: String,
+    /// The folder holding the session and each torrent's own file.
+    pub data_dir: String,
 }
 
 #[tauri::command]
@@ -199,6 +202,8 @@ pub fn bootstrap(state: tauri::State<'_, AppState>) -> Bootstrap {
         warnings: state.startup_warnings.clone(),
         settings_problem: state.settings_problem.clone(),
         self_updates: crate::flatpak::app_id().is_none(),
+        settings_file: state.paths.settings_file().to_string_lossy().into_owned(),
+        data_dir: state.paths.data_dir.to_string_lossy().into_owned(),
     }
 }
 

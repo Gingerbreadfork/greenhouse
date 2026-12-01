@@ -162,6 +162,10 @@ export interface Bootstrap {
   version: string;
   default_download_dir: string;
   home_dir: string;
+  /** The settings file, as an absolute path. */
+  settings_file: string;
+  /** Where session state and torrent files are kept, without a trailing separator. */
+  data_dir: string;
   /** "linux", "windows" or "macos". */
   platform: string;
   /** The interface traffic is tied to for this run, if any. */

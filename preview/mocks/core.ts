@@ -21,6 +21,8 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         version: pkg.version,
         default_download_dir: '/home/you/Downloads',
         home_dir: '/home/you',
+        settings_file: '/home/you/.config/greenhouse/settings.json',
+        data_dir: '/home/you/.local/share/greenhouse',
         platform: 'linux',
         bound_interface: null,
         warnings: [],

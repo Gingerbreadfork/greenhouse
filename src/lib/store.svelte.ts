@@ -56,6 +56,9 @@ class Store {
   ready = $state(false);
   version = $state('');
   homeDir = $state('');
+  /** Where the settings file and the session data really live. */
+  settingsFile = $state('');
+  dataDir = $state('');
   platform = $state('');
   defaultDir = $state('');
   /** The interface traffic is tied to for this run, if any. */
@@ -192,6 +195,8 @@ class Store {
     this.settings = boot.settings;
     this.version = boot.version;
     this.homeDir = boot.home_dir;
+    this.settingsFile = boot.settings_file ?? '';
+    this.dataDir = boot.data_dir ?? '';
     this.platform = boot.platform;
     this.defaultDir = boot.default_download_dir;
     this.boundInterface = boot.bound_interface;
