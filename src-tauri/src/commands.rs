@@ -329,6 +329,7 @@ pub async fn torrent_action(
             state.disk_paused.lock().remove(&info_hash);
             if action == "delete" {
                 state.seeding.lock().forget(&info_hash);
+                let _ = tokio::fs::remove_file(state.paths.source_file(&info_hash)).await;
             }
         }
         _ => {}
@@ -3647,8 +3648,12 @@ mod tests {
             state.queue_paused.lock().insert(row.info_hash.clone());
             state.disk_paused.lock().insert(row.info_hash.clone());
 
+            let stored = state.paths.source_file(&row.info_hash);
+            assert!(stored.exists());
+
             torrent_action(app.state(), id, "delete".into()).await.unwrap();
 
+            assert!(!stored.exists());
             row.uploaded_bytes = 0;
             let mut rows = [row];
             state.seeding.lock().overlay(&mut rows);

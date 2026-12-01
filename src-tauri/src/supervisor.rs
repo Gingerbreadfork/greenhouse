@@ -350,6 +350,9 @@ impl Supervisor {
             state.queue_paused.lock().retain(&live);
             state.disk_paused.lock().retain(&live);
             state.pending_moves.lock().retain(&live);
+            let kept: HashSet<String> = live.iter().map(|h| h.to_string()).collect();
+            let sources = state.paths.sources_dir();
+            tokio::task::spawn_blocking(move || prune_sources(&sources, &kept));
         }
 
         self.announce_finished(app, state, rows);
@@ -735,6 +738,20 @@ async fn finish_move<R: Runtime>(app: AppHandle<R>, job: MoveJob, resumed: bool)
     state.moving.lock().remove(&row.info_hash);
 }
 
+/// Removes the stored torrent files of torrents that are no longer kept.
+fn prune_sources(dir: &Path, kept: &HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        let is_torrent = path.extension().is_some_and(|ext| ext == "torrent");
+        let hash = path.file_stem().and_then(|stem| stem.to_str());
+        if is_torrent && hash.is_some_and(|hash| !kept.contains(hash)) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn report_failed_move<R: Runtime>(app: &AppHandle<R>, name: &str, note: String, body: String) {
     activity::record(app, "failed", name.to_string(), Some(note));
     let _ = app
@@ -765,6 +782,23 @@ mod tests {
         again.retain(&HashSet::new());
         assert!(!Holds::load(file.clone()).contains("aaa"));
         std::fs::remove_file(&file).ok();
+    }
+
+    #[test]
+    fn stored_torrent_files_go_with_their_torrents() {
+        let dir = std::env::temp_dir().join(format!("gh-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["aaa.torrent", "bbb.torrent", "notes.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        prune_sources(&dir, &set(&["aaa"]));
+
+        assert!(dir.join("aaa.torrent").exists());
+        assert!(!dir.join("bbb.torrent").exists());
+        assert!(dir.join("notes.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     const MB: u64 = 1024 * 1024;

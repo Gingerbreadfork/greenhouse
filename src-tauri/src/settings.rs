@@ -212,7 +212,11 @@ impl Paths {
     /// Where we keep a copy of each torrent's original source, so trackers can
     /// be re-applied later without re-fetching metadata from the swarm.
     pub fn source_file(&self, info_hash: &str) -> PathBuf {
-        self.data_dir.join("sources").join(format!("{info_hash}.torrent"))
+        self.sources_dir().join(format!("{info_hash}.torrent"))
+    }
+
+    pub fn sources_dir(&self) -> PathBuf {
+        self.data_dir.join("sources")
     }
 
     /// Torrents downloading into the incomplete folder, and where each one
