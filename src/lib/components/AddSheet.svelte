@@ -36,7 +36,7 @@
   let extraPackIds = $state<string[]>([]);
   let extraText = $state('');
   let showExtra = $state(false);
-  let excluded = $state<number[]>(untrack(() => [...staged.skipped]));
+  let excluded = $state.raw(new Set<number>(untrack(() => staged.skipped)));
   let touchedFiles = $state(false);
 
   const autoPacks = $derived(settings.packs.filter((p) => p.enabled));
@@ -56,7 +56,14 @@
 
   const injected = $derived(chosenTrackers.length - info.trackers.length);
 
-  const included = $derived(info.files.filter((f) => !excluded.includes(f.index)));
+  const included = $derived(info.files.filter((f) => !excluded.has(f.index)));
+  const allIncluded = $derived(info.files.length > 0 && included.length === info.files.length);
+
+  let fileQuery = $state('');
+  const shownFiles = $derived.by(() => {
+    const q = fileQuery.trim().toLowerCase();
+    return q ? info.files.filter((f) => f.name.toLowerCase().includes(q)) : info.files;
+  });
   const includedBytes = $derived(included.reduce((sum, f) => sum + f.length, 0));
   const totalBytes = $derived(info.total_bytes || includedBytes);
 
@@ -87,7 +94,7 @@
       .resolveStaged(untrack(() => staged.token))
       .then((next) => {
         resolved = next;
-        if (!touchedFiles) excluded = [...next.skipped];
+        if (!touchedFiles) excluded = new Set(next.skipped);
       })
       .catch((e) => {
         failed = String(e);
@@ -100,12 +107,25 @@
 
   function toggleFile(index: number, on: boolean) {
     touchedFiles = true;
-    excluded = on ? excluded.filter((i) => i !== index) : [...excluded, index];
+    excluded = on
+      ? new Set([...excluded].filter((i) => i !== index))
+      : new Set([...excluded, index]);
   }
 
+  function toggleAll(on: boolean) {
+    touchedFiles = true;
+    excluded = on ? new Set() : new Set(info.files.map((f) => f.index));
+  }
+
+  const skipped = $derived(new Set(info.skipped));
   const skippedShown = $derived(
-    info.files.filter((f) => info.skipped.includes(f.index) && excluded.includes(f.index))
+    info.files.filter((f) => skipped.has(f.index) && excluded.has(f.index))
   );
+
+  function includeSkipped() {
+    touchedFiles = true;
+    excluded = new Set([...excluded].filter((i) => !skipped.has(i)));
+  }
 
   function togglePack(id: string, on: boolean) {
     extraPackIds = on ? [...extraPackIds, id] : extraPackIds.filter((p) => p !== id);
@@ -258,12 +278,7 @@
 
   {#if info.files.length > 1 || info.skipped.length > 0}
     <section class="block">
-      <div class="head">
-        <h3>Files</h3>
-        <span class="tally">
-          {included.length} of {info.files.length} · {bytes(includedBytes)}
-        </span>
-      </div>
+      <h3>Files</h3>
       {#if skippedShown.length > 0}
         <p class="skipnote">
           <Icon name="alert" size={13} />
@@ -272,33 +287,49 @@
             {skippedShown.length === 1 ? 'file is' : 'files are'} unticked because of the file
             types you skip by default.
           </span>
-          <button
-            class="link"
-            onclick={() => {
-              touchedFiles = true;
-              excluded = [];
-            }}>Include them</button
-          >
+          <button class="link" onclick={includeSkipped}>Include them</button>
         </p>
       {/if}
-      <div class="files">
-        {#each info.files as file (file.index)}
-          <div class="file">
-            <Check
-              checked={!excluded.includes(file.index)}
-              onchange={(on) => toggleFile(file.index, on)}
-            >
-              {#snippet children()}
-                <span class="fname" title={file.name}>
-                  <Icon name={fileKind(file.name)} size={13} />
-                  {file.name}
-                </span>
-                <span class="fsize num">{bytes(file.length)}</span>
-              {/snippet}
-            </Check>
-          </div>
-        {/each}
+      <div class="files-head">
+        <Check
+          checked={allIncluded}
+          indeterminate={included.length > 0 && !allIncluded}
+          onchange={toggleAll}
+          label="{included.length} of {info.files.length} files"
+          hint={bytes(includedBytes)}
+        />
       </div>
+      {#if info.files.length > 12}
+        <input
+          class="filter"
+          bind:value={fileQuery}
+          placeholder="Filter files"
+          spellcheck="false"
+          aria-label="Filter files"
+        />
+      {/if}
+      {#if fileQuery && shownFiles.length === 0}
+        <p class="nomatch">No files match “{fileQuery}”.</p>
+      {:else}
+        <div class="files">
+          {#each shownFiles as file (file.index)}
+            <div class="file">
+              <Check
+                checked={!excluded.has(file.index)}
+                onchange={(on) => toggleFile(file.index, on)}
+              >
+                {#snippet children()}
+                  <span class="fname" title={file.name}>
+                    <Icon name={fileKind(file.name)} size={13} />
+                    {file.name}
+                  </span>
+                  <span class="fsize num">{bytes(file.length)}</span>
+                {/snippet}
+              </Check>
+            </div>
+          {/each}
+        </div>
+      {/if}
     </section>
   {/if}
 
@@ -484,6 +515,28 @@
   .skipnote span { flex: 1; }
 
   .skipnote .link { color: inherit; font-weight: 600; white-space: nowrap; }
+
+  .files-head { margin-bottom: 9px; }
+
+  .filter {
+    width: 100%;
+    height: 28px;
+    margin-bottom: 6px;
+    padding: 0 10px;
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-md);
+    background: var(--ground);
+    font-size: 12px;
+    user-select: text;
+  }
+
+  .filter:focus { outline: none; border-color: var(--accent); }
+
+  .nomatch {
+    margin: 0 0 6px;
+    font-size: 12px;
+    color: var(--ink-faint);
+  }
 
   .files {
     max-height: 190px;
