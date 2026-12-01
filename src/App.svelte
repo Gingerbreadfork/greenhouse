@@ -22,7 +22,7 @@
   import Icon from './lib/components/Icon.svelte';
 
   import { api } from './lib/api';
-  import { store } from './lib/store.svelte';
+  import { store, toggleAction } from './lib/store.svelte';
   import type { RestoreToken, StagedInfo, TorrentRow } from './lib/types';
 
   let staged = $state<StagedInfo | null>(null);
@@ -166,22 +166,29 @@
       return;
     }
 
+    // Only the ones not already there, and none whose files are being moved.
+    const pausing = action === 'pause';
+    const targets = chosen.filter((t) => t.state !== 'moving' && t.stopped !== pausing);
+    const done = pausing ? 'paused' : 'resumed';
+    if (targets.length === 0) {
+      store.toast(pausing ? 'Nothing to pause' : 'Nothing to resume', 'info');
+      return;
+    }
+
     const results = await Promise.allSettled(
-      chosen.map((t) => api.torrentAction(t.id, action))
+      targets.map((t) => api.torrentAction(t.id, action))
     );
     const failed = results.filter((r) => r.status === 'rejected').length;
     await store.refresh();
     if (failed > 0) {
-      store.toast(
-        `${failed} of ${chosen.length} could not be ${action === 'pause' ? 'paused' : 'resumed'}`,
-        'bad'
-      );
+      store.toast(`${failed} of ${targets.length} could not be ${done}`, 'bad');
     } else {
-      store.toast(
-        `${chosen.length} torrents ${action === 'pause' ? 'paused' : 'resumed'}`,
-        'good'
-      );
+      store.toast(`${plural(targets.length)} ${done}`, 'good');
     }
+  }
+
+  function plural(count: number) {
+    return count === 1 ? '1 torrent' : `${count} torrents`;
   }
 
   async function remove(torrents: TorrentRow[], deleteFiles: boolean) {
@@ -317,22 +324,40 @@
     event.preventDefault();
     if (!store.isSelected(id)) store.selectOnly(id);
     const chosen = store.selectedTorrents;
+    if (chosen.length === 0) return;
     const many = chosen.length > 1;
     const subject = many ? `${chosen.length} torrents` : null;
     const first = chosen[0];
-    const paused = first?.stopped;
+    const space = toggleAction(chosen);
+
+    // One torrent offers what Space does. A mixed selection offers both, each
+    // counting the torrents it would change.
+    const free = chosen.filter((t) => t.state !== 'moving');
+    const running = many ? free.filter((t) => !t.stopped).length : Number(space === 'pause');
+    const stopped = many ? free.length - running : Number(space === 'start');
+    const toggles: MenuItem[] = [];
+    if (running > 0) {
+      toggles.push({
+        label: many ? `Pause ${plural(running)}` : 'Pause',
+        icon: 'pause',
+        hint: space === 'pause' ? 'Space' : undefined,
+        run: () => (many ? bulk('pause') : act(first.id, 'pause'))
+      });
+    }
+    if (stopped > 0) {
+      toggles.push({
+        label: many ? `Resume ${plural(stopped)}` : 'Resume',
+        icon: 'play',
+        hint: space === 'start' ? 'Space' : undefined,
+        run: () => (many ? bulk('start') : act(first.id, 'start'))
+      });
+    }
 
     menu = {
       x: event.clientX,
       y: event.clientY,
       items: [
-        {
-          label: paused ? (subject ? `Resume ${subject}` : 'Resume') : subject ? `Pause ${subject}` : 'Pause',
-          icon: paused ? 'play' : 'pause',
-          hint: 'Space',
-          run: () => (many ? bulk(paused ? 'start' : 'pause') : act(first.id, paused ? 'start' : 'pause'))
-        },
-        'separator',
+        ...(toggles.length > 0 ? [...toggles, 'separator' as const] : []),
         {
           label: subject ? `Add trackers to ${subject}…` : 'Add trackers…',
           icon: 'link',

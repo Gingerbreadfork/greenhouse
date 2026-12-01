@@ -33,6 +33,28 @@ describe('TorrentList', () => {
     expect(actions).toEqual([torrent.stopped ? 'start' : 'pause']);
   });
 
+  it('pauses a mixed selection with Space, whichever row has the cursor', async () => {
+    const bulk: string[] = [];
+    render(TorrentList, {
+      onaction() {},
+      ontrackers() {},
+      onbulktrackers() {},
+      onbulk: (action: string) => bulk.push(action),
+      oncontext() {},
+      onpick() {}
+    });
+    const paused = store.torrents.find((t) => t.state === 'paused')!;
+    const running = store.torrents.find((t) => t.state === 'downloading')!;
+
+    // The cursor ends on the paused one.
+    store.selectOnly(running.id);
+    store.toggleSelect(paused.id);
+    await fireEvent.keyDown(screen.getByRole('grid'), { key: ' ' });
+    await fireEvent.keyDown(screen.getByRole('grid'), { key: 'Delete', shiftKey: true });
+    expect(bulk).toEqual(['pause', 'delete']);
+    store.clearSelection();
+  });
+
   it('keeps the list reachable when the cursor row is filtered out', async () => {
     const { container } = render(TorrentList, {
       onaction() {},

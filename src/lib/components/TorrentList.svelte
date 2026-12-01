@@ -3,7 +3,7 @@
   import Icon from './Icon.svelte';
   import TorrentRow from './TorrentRow.svelte';
   import PendingRow from './PendingRow.svelte';
-  import { store, type SortKey } from '../store.svelte';
+  import { store, toggleAction, type SortKey } from '../store.svelte';
 
   let {
     onaction,
@@ -138,9 +138,8 @@
       case ' ':
         if (cursorTorrent) {
           event.preventDefault();
-          const paused = cursorTorrent.stopped;
-          if (count > 1) onbulk(paused ? 'start' : 'pause');
-          else onaction(cursorTorrent.id, paused ? 'start' : 'pause');
+          if (count > 1) onbulk(toggleAction(store.selectedTorrents));
+          else onaction(cursorTorrent.id, toggleAction([cursorTorrent]));
         }
         return;
       case 'Delete':

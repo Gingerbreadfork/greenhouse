@@ -549,6 +549,11 @@ export function inFilter(t: TorrentRow, filter: Filter): boolean {
   }
 }
 
+/** What Space does to a selection: pause it while any of it runs, otherwise resume. */
+export function toggleAction(torrents: TorrentRow[]): 'pause' | 'start' {
+  return torrents.some((t) => !t.stopped && t.state !== 'moving') ? 'pause' : 'start';
+}
+
 /** The desktop's current preference, defaulting to dark where unknown. */
 export function prefersDark(): boolean {
   try {

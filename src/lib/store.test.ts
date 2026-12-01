@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import pkg from '../../package.json';
 import { api } from './api';
-import { store } from './store.svelte';
+import { store, toggleAction } from './store.svelte';
 import { listeners } from '../../preview/mocks/core';
 import { restarts } from '../../preview/mocks/process';
 import { installed, offer } from '../../preview/mocks/updater';
@@ -91,6 +91,14 @@ describe('store', () => {
     store.filter = 'issues';
     expect(store.visible).not.toContain(queued);
     store.filter = 'all';
+  });
+
+  it('pauses a selection while any of it runs, and resumes it otherwise', () => {
+    const running = store.torrents.find((t) => !t.stopped && t.state === 'downloading')!;
+    const paused = store.torrents.find((t) => t.stopped && t.state === 'paused')!;
+    expect(toggleAction([paused, running])).toBe('pause');
+    expect(toggleAction([paused])).toBe('start');
+    expect(toggleAction([{ ...running, state: 'moving' }])).toBe('start');
   });
 
   it('applies a settings patch and the chrome that goes with it', async () => {
