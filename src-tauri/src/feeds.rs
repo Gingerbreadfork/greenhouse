@@ -178,7 +178,7 @@ pub fn episode_key(title: &str) -> Option<String> {
         [
             r"(?i)^(?P<show>.*?)[\s._-]*\bS(?P<s>\d{1,2})[\s._-]?E(?P<e>\d{1,3})\b",
             r"(?i)^(?P<show>.*?)[\s._-]*\b(?P<s>\d{1,2})x(?P<e>\d{2,3})\b",
-            r"^(?P<show>.*?)\s+-\s+(?P<e>\d{1,3})(?:v\d+)?\b",
+            r"^(?P<show>.*?)\s+-\s+(?P<e>\d{1,3})(?:v\d+)?(?P<point>\.\d+)?\b",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("episode pattern"))
@@ -187,7 +187,8 @@ pub fn episode_key(title: &str) -> Option<String> {
     patterns.iter().find_map(|p| {
         let caps = p.captures(title)?;
         let show = show_name(&caps["show"]);
-        if show.is_empty() {
+        // "Name - 24.04" is a version, and "Show - 12.5" is not episode 12.
+        if show.is_empty() || caps.name("point").is_some() {
             return None;
         }
         let episode: u32 = caps["e"].parse().ok()?;
@@ -586,7 +587,11 @@ mod tests {
         assert_eq!(key("Show Name 2x05 HDTV"), "show name|2x5");
         assert_eq!(key("[Group] Show Name - 02 [1080p]"), "show name|2");
         assert_eq!(key("[Other] Show_Name - 02v2 (720p)"), "show name|2");
+        assert_eq!(key("[Group] Show Name - 02.mkv"), "show name|2");
+        assert_eq!(key("Show Name - 02.1080p.mkv"), "show name|2");
         assert_eq!(episode_key("Distro 13.1 netinst"), None);
+        assert_eq!(episode_key("Distro - 24.04"), None);
+        assert_eq!(episode_key("[Group] Show Name - 12.5 [1080p]"), None);
         assert_eq!(episode_key("Film (2024) 1920x1080"), None);
         assert_eq!(episode_key("S01E02"), None);
     }
