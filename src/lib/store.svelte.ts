@@ -91,13 +91,14 @@ class Store {
   restartingEngine = $state(false);
 
   view = $state<View>('torrents');
-  filter = $state<Filter>('all');
-  query = $state('');
+  private shownFilter = $state<Filter>('all');
+  private search = $state('');
   sortKey = $state<SortKey>('added');
   sortDir = $state<'asc' | 'desc'>('asc');
 
   /** Ids of every selected row. */
   selection = $state<number[]>([]);
+  private picked = $derived(new Set(this.selection));
   /** The row that holds keyboard focus, and the one the inspector describes. */
   cursor = $state<number | null>(null);
   /** Where a shift-range selection started. */
@@ -164,8 +165,31 @@ class Store {
   });
 
   selected = $derived(this.torrents.find((t) => t.id === this.cursor) ?? null);
-  selectedTorrents = $derived(this.torrents.filter((t) => this.selection.includes(t.id)));
-  isSelected = (id: number) => this.selection.includes(id);
+  /** The cursor row is in the list on screen, so keys can act on it. */
+  cursorShown = $derived(this.cursor !== null && this.visible.some((t) => t.id === this.cursor));
+  /** Selected torrents in view order. One that has left the view is not acted on. */
+  selectedTorrents = $derived(this.visible.filter((t) => this.picked.has(t.id)));
+  isSelected = (id: number) => this.picked.has(id);
+
+  get filter() {
+    return this.shownFilter;
+  }
+
+  set filter(next: Filter) {
+    if (next === this.shownFilter) return;
+    this.shownFilter = next;
+    this.keepSelectionIn(this.visible);
+  }
+
+  get query() {
+    return this.search;
+  }
+
+  set query(next: string) {
+    if (next === this.search) return;
+    this.search = next;
+    this.keepSelectionIn(this.visible);
+  }
 
   async init() {
     watchSystemTheme((dark) => {

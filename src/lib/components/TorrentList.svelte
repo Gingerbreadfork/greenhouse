@@ -35,7 +35,7 @@
   let grid = $state<HTMLElement | null>(null);
 
   const sortLabel = $derived(sorts.find((s) => s.key === store.sortKey)?.label ?? 'Date added');
-  const count = $derived(store.selection.length);
+  const count = $derived(store.selectedTorrents.length);
   /** Adds still waiting for metadata belong with the downloads. */
   const pending = $derived(
     store.filter === 'all' || store.filter === 'downloading' ? store.pending : []
@@ -75,7 +75,8 @@
   }
 
   function onGridKey(event: KeyboardEvent) {
-    const cursorTorrent = store.selected;
+    // Keys act only on a row that is in view.
+    const cursorTorrent = store.cursorShown ? store.selected : null;
     // A focused button in a row answers Enter and Space itself.
     const onButton = event.target instanceof Element && event.target.closest('button') !== null;
     if (onButton && (event.key === 'Enter' || event.key === ' ')) return;
@@ -240,7 +241,7 @@
         <TorrentRow
           {torrent}
           selected={store.isSelected(torrent.id)}
-          isCursor={store.cursor === torrent.id || (store.cursor === null && index === 0)}
+          isCursor={store.cursorShown ? store.cursor === torrent.id : index === 0}
           bulkMode={count > 1}
           onselect={(e) => onRowClick(e, torrent.id)}
           oncontext={(e) => oncontext(e, torrent.id)}

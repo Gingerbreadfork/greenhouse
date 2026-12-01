@@ -59,6 +59,27 @@ describe('store', () => {
     store.clearSelection();
   });
 
+  it('drops selected torrents a new filter or search hides', () => {
+    const seed = store.torrents.find((t) => t.state === 'seeding')!;
+    const download = store.torrents.find((t) => t.state === 'downloading')!;
+    store.selectOnly(download.id);
+    store.toggleSelect(seed.id);
+
+    store.filter = 'seeding';
+    expect(store.selection).toEqual([seed.id]);
+    expect(store.cursor).toBe(seed.id);
+    expect(store.selectedTorrents).toEqual([seed]);
+
+    store.query = 'no torrent is called this';
+    expect(store.selection).toEqual([]);
+    expect(store.cursor).toBeNull();
+    expect(store.inspectorOpen).toBe(false);
+    expect(store.cursorShown).toBe(false);
+
+    store.query = '';
+    store.filter = 'all';
+  });
+
   it('files a queued torrent with the ones waiting for the same slot', () => {
     const queued = store.torrents.find((t) => t.queued)!;
     expect(queued.finished).toBe(false);
