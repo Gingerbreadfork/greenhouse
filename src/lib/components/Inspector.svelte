@@ -96,6 +96,18 @@
     setSelection(next, on ? 'All files included' : 'Only the first file kept');
   }
 
+  function onTabKey(event: KeyboardEvent, index: number) {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    let next: number | undefined;
+    if (step) next = (index + step + tabs.length) % tabs.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = tabs.length - 1;
+    if (next === undefined) return;
+    event.preventDefault();
+    tab = tabs[next].key;
+    document.getElementById(`inspector-tab-${tab}`)?.focus();
+  }
+
   function playable(name: string) {
     const kind = fileKind(name);
     return kind === 'video' || kind === 'audio';
@@ -160,17 +172,26 @@
     </button>
   </header>
 
-  <nav class="tabs">
-    {#each tabs as t (t.key)}
-      <button class:on={tab === t.key} onclick={() => (tab = t.key)}>
+  <div class="tabs" role="tablist" aria-label="Details">
+    {#each tabs as t, i (t.key)}
+      <button
+        id="inspector-tab-{t.key}"
+        role="tab"
+        aria-selected={tab === t.key}
+        aria-controls="inspector-panel"
+        tabindex={tab === t.key ? 0 : -1}
+        class:on={tab === t.key}
+        onclick={() => (tab = t.key)}
+        onkeydown={(e) => onTabKey(e, i)}
+      >
         {t.label}
         {#if t.key === 'trackers' && detail}<span class="badge num">{detail.trackers.length}</span>{/if}
         {#if t.key === 'peers' && peerRows.length}<span class="badge num">{peerRows.length}</span>{/if}
       </button>
     {/each}
-  </nav>
+  </div>
 
-  <div class="scroll">
+  <div class="scroll" id="inspector-panel" role="tabpanel" aria-labelledby="inspector-tab-{tab}">
     {#if tab === 'overview'}
       <div class="gauge">
         <div class="gauge-meta">
