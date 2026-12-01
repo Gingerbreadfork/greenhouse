@@ -13,10 +13,10 @@
     oncontext,
     onpick
   }: {
-    onaction: (id: number, action: 'pause' | 'start' | 'remove' | 'reveal') => void;
+    onaction: (id: number, action: 'pause' | 'start' | 'remove' | 'delete' | 'reveal') => void;
     ontrackers: (id: number) => void;
     onbulktrackers: () => void;
-    onbulk: (action: 'pause' | 'start' | 'remove') => void;
+    onbulk: (action: 'pause' | 'start' | 'remove' | 'delete') => void;
     oncontext: (event: MouseEvent, id: number) => void;
     onpick: () => void;
   } = $props();
@@ -147,8 +147,9 @@
       case 'Backspace':
         if (cursorTorrent) {
           event.preventDefault();
-          if (count > 1) onbulk('remove');
-          else onaction(cursorTorrent.id, 'remove');
+          const action = event.shiftKey ? 'delete' : 'remove';
+          if (count > 1) onbulk(action);
+          else onaction(cursorTorrent.id, action);
         }
         return;
     }

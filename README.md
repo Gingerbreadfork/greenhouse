@@ -183,6 +183,7 @@ app.
 | <kbd>Enter</kbd> | Show or hide the details panel |
 | <kbd>Space</kbd> | Pause or resume |
 | <kbd>Delete</kbd> | Remove |
+| <kbd>Shift</kbd> <kbd>Delete</kbd> | Remove and delete the downloaded files |
 | <kbd>Esc</kbd> | Clear the selection, or close a panel |
 | <kbd>Ctrl</kbd> <kbd>O</kbd> | Choose a torrent file |
 | <kbd>Ctrl</kbd> <kbd>V</kbd> | Paste a magnet link into the search bar |

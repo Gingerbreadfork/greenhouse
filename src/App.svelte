@@ -27,7 +27,7 @@
 
   let staged = $state<StagedInfo | null>(null);
   let staging = $state(false);
-  let removing = $state<TorrentRow[] | null>(null);
+  let removing = $state<{ torrents: TorrentRow[]; withFiles: boolean } | null>(null);
   let bulkTrackers = $state<TorrentRow[] | null>(null);
   let shortcuts = $state(false);
   let dropping = $state(false);
@@ -125,7 +125,13 @@
     for (const path of list) enqueue('file', path);
   }
 
-  async function act(id: number, action: 'pause' | 'start' | 'remove' | 'reveal') {
+  /** Asks first when the settings say to, and always before deleting files. */
+  function askRemove(torrents: TorrentRow[], withFiles: boolean) {
+    if (withFiles || store.settings?.confirm_remove) removing = { torrents, withFiles };
+    else void remove(torrents, false);
+  }
+
+  async function act(id: number, action: 'pause' | 'start' | 'remove' | 'delete' | 'reveal') {
     const torrent = store.torrents.find((t) => t.id === id);
     if (!torrent) return;
     if (torrent.state === 'moving') {
@@ -138,9 +144,8 @@
       return;
     }
 
-    if (action === 'remove') {
-      if (store.settings?.confirm_remove) removing = [torrent];
-      else await remove([torrent], false);
+    if (action === 'remove' || action === 'delete') {
+      askRemove([torrent], action === 'delete');
       return;
     }
 
@@ -152,13 +157,12 @@
     }
   }
 
-  async function bulk(action: 'pause' | 'start' | 'remove') {
+  async function bulk(action: 'pause' | 'start' | 'remove' | 'delete') {
     const chosen = store.selectedTorrents;
     if (chosen.length === 0) return;
 
-    if (action === 'remove') {
-      if (store.settings?.confirm_remove) removing = chosen;
-      else await remove(chosen, false);
+    if (action === 'remove' || action === 'delete') {
+      askRemove(chosen, action === 'delete');
       return;
     }
 
@@ -359,6 +363,13 @@
           danger: true,
           hint: 'Del',
           run: () => (many ? bulk('remove') : act(first.id, 'remove'))
+        },
+        {
+          label: subject ? `Delete ${subject} and their files…` : 'Delete with files…',
+          icon: 'trash',
+          danger: true,
+          hint: 'Shift Del',
+          run: () => (many ? bulk('delete') : act(first.id, 'delete'))
         }
       ]
     };
@@ -485,9 +496,10 @@
 
 {#if removing}
   <RemoveDialog
-    torrents={removing}
+    torrents={removing.torrents}
+    withFiles={removing.withFiles}
     onclose={() => (removing = null)}
-    onconfirm={(deleteFiles) => remove(removing!, deleteFiles)}
+    onconfirm={(deleteFiles) => remove(removing!.torrents, deleteFiles)}
   />
 {/if}
 

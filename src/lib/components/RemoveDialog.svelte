@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Sheet from './Sheet.svelte';
   import Check from './Check.svelte';
   import { bytes } from '../format';
@@ -6,15 +7,18 @@
 
   let {
     torrents,
+    withFiles = false,
     onclose,
     onconfirm
   }: {
     torrents: TorrentRow[];
+    /** Opens with the box to delete the files already ticked. */
+    withFiles?: boolean;
     onclose: () => void;
     onconfirm: (deleteFiles: boolean) => void;
   } = $props();
 
-  let deleteFiles = $state(false);
+  let deleteFiles = $state(untrack(() => withFiles));
 
   const many = $derived(torrents.length > 1);
   const onDisk = $derived(torrents.reduce((sum, t) => sum + t.progress_bytes, 0));

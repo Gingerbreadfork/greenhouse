@@ -21,6 +21,7 @@
         [['Enter'], 'Show or hide the details panel'],
         [['Space'], 'Pause or resume'],
         [['Delete'], 'Remove'],
+        [['Shift', 'Delete'], 'Delete with the downloaded files'],
         [['Double click'], 'Open the folder'],
         [['Right click'], 'Everything else']
       ]
