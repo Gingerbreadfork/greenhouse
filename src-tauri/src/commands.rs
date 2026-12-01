@@ -211,8 +211,12 @@ pub fn take_launch_arguments(state: tauri::State<'_, AppState>) -> Vec<String> {
 
 /// Bytes free on the volume a folder is on, or will be on once it exists.
 #[tauri::command]
-pub fn free_space(path: String) -> Option<u64> {
-    settings::free_space(std::path::Path::new(path.trim()))
+pub async fn free_space(path: String) -> Option<u64> {
+    // A folder on a dead network mount can take a long time to answer.
+    tokio::task::spawn_blocking(move || settings::free_space(Path::new(path.trim())))
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]
@@ -226,17 +230,22 @@ pub fn quit(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     next: Settings,
 ) -> CmdResult<Settings> {
     feeds::validate(&next.feeds)?;
-    if next.start_on_login != state.settings.read().start_on_login {
-        background::sync_autostart(next.start_on_login)
+    let wanted = next.start_on_login;
+    if wanted != state.settings.read().start_on_login {
+        // In a Flatpak this waits for the desktop to answer.
+        tokio::task::spawn_blocking(move || background::sync_autostart(wanted))
+            .await
+            .map_err(err)?
             .map_err(|e| format!("could not change the login entry: {e}"))?;
     }
-    background::sync_tray(&app, next.close_to_background);
+    let tray = (app.clone(), next.close_to_background);
+    let _ = app.run_on_main_thread(move || background::sync_tray(&tray.0, tray.1));
     state
         .session()
         .ratelimits
@@ -254,7 +263,7 @@ pub fn save_settings(
     Ok(next)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_torrents(state: tauri::State<'_, AppState>) -> Vec<TorrentRow> {
     rows_with_totals(&state)
 }
@@ -283,12 +292,12 @@ pub fn session_stats(state: tauri::State<'_, AppState>) -> SessionSummary {
     engine::session_summary(&state.session(), &state.settings.read())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn torrent_detail(state: tauri::State<'_, AppState>, id: usize) -> CmdResult<TorrentDetail> {
     engine::torrent_detail(&state.api(), &state.paths, id).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn torrent_pieces(
     state: tauri::State<'_, AppState>,
     id: usize,
@@ -2001,7 +2010,7 @@ fn is_windows_device(stem: &str) -> bool {
 }
 
 /// The file name offered when saving a torrent's .torrent file.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn torrent_file_name(state: tauri::State<'_, AppState>, id: usize) -> CmdResult<String> {
     Ok(format!("{}.torrent", torrent_file(&state, id)?.stem))
 }
