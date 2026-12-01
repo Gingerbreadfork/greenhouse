@@ -1522,17 +1522,31 @@ async fn commit_resolved(
 fn resolve_output_folder(chosen: &str, session_default: &str, staged: &Staged) -> Option<String> {
     let chosen = chosen.trim();
     if chosen.is_empty() || chosen == session_default {
-        return None;
+        // The engine names the sub-folder after the torrent as it is, which
+        // Windows refuses for some names.
+        let refused = cfg!(windows) && staged.name != safe_name(staged);
+        return refused.then(|| explicit_output_folder(session_default, staged));
     }
     Some(explicit_output_folder(chosen, staged))
 }
 
+/// The torrent's name as a folder name.
 fn safe_name(staged: &Staged) -> Option<String> {
-    staged
-        .name
-        .as_ref()
-        .map(|n| n.replace(['/', '\\'], "_"))
-        .filter(|n| !n.is_empty())
+    folder_name(staged.name.as_deref()?, cfg!(windows))
+}
+
+/// A name that stays one folder inside its parent. For Windows it also loses
+/// everything Windows refuses in a name.
+fn folder_name(name: &str, for_windows: bool) -> Option<String> {
+    if for_windows {
+        return file_stem(name);
+    }
+    let name = name.replace(['/', '\\'], "_");
+    match name.as_str() {
+        "" => None,
+        "." | ".." => Some(name.replace('.', "_")),
+        _ => Some(name),
+    }
 }
 
 /// Where the files finally live: the base folder, plus the torrent's own
@@ -2367,6 +2381,35 @@ mod tests {
         let address = Staged { source: "https://site.example/a.torrent".into(), ..link };
         assert_eq!(own_file(&address, found.clone()), found);
         assert_eq!(own_file(&staged_file(found.to_vec()), found.clone()), found);
+    }
+
+    #[test]
+    fn folder_names_stay_inside_their_parent() {
+        let name = |n: &str| folder_name(n, false);
+        assert_eq!(name("Some Release").as_deref(), Some("Some Release"));
+        assert_eq!(name("a/b\\c").as_deref(), Some("a_b_c"));
+        assert_eq!(name("..").as_deref(), Some("__"));
+        assert_eq!(name(".").as_deref(), Some("_"));
+        assert_eq!(name("Film: Part 1?").as_deref(), Some("Film: Part 1?"));
+        assert_eq!(name(""), None);
+
+        let windows = |n: &str| folder_name(n, true);
+        assert_eq!(windows("Film: Part 1?").as_deref(), Some("Film_ Part 1_"));
+        assert_eq!(windows("ends with a dot.").as_deref(), Some("ends with a dot"));
+        assert_eq!(windows("..").as_deref(), None);
+        assert_eq!(windows("NUL").as_deref(), Some("_NUL"));
+
+        let staged = Staged {
+            name: Some("..".into()),
+            files: vec![
+                StagedFile { index: 0, name: "a".into(), components: vec![], length: 1 },
+                StagedFile { index: 1, name: "b".into(), components: vec![], length: 1 },
+            ],
+            ..staged_file(Vec::new())
+        };
+        let inside = PathBuf::from(explicit_output_folder("/dl", &staged));
+        assert!(inside.starts_with("/dl"));
+        assert!(inside.components().all(|c| !matches!(c, std::path::Component::ParentDir)));
     }
 
     #[test]
