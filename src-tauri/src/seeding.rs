@@ -190,6 +190,7 @@ mod tests {
             private: false,
             stopped: state != "seeding",
             waiting_for_space: false,
+            queued: false,
             downloaded_now: 0,
         }
     }

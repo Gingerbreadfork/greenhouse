@@ -201,6 +201,11 @@
         <p class="problem">
           <Icon name="disk" size={14} />Waiting for disk space. It carries on when there is room.
         </p>
+      {:else if torrent.queued}
+        <p class="problem calm">
+          <Icon name="history" size={14} />Queued. It {torrent.finished ? 'seeds' : 'starts'} on its
+          own when a slot frees up.
+        </p>
       {/if}
 
       <div class="rows">
@@ -595,6 +600,11 @@
     color: var(--alarm);
     font-size: 11.5px;
     line-height: 1.5;
+  }
+
+  .problem.calm {
+    background: var(--surface-hi);
+    color: var(--ink-dim);
   }
 
   @keyframes slide {

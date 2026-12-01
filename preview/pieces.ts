@@ -63,7 +63,8 @@ const shapes: Record<number, Shape> = {
   },
   9: { pieceSize: MB, order: 'scattered' },
   10: { pieceSize: 4 * MB, order: 'scattered' },
-  11: { pieceSize: MB, order: 'scattered' }
+  11: { pieceSize: MB, order: 'scattered' },
+  12: { pieceSize: MB, order: 'streaming' }
 };
 
 /** File ticks changed in the preview, by torrent. */

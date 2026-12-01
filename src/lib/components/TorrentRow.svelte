@@ -34,10 +34,13 @@
   };
 
   const waiting = $derived(torrent.waiting_for_space);
+  const queued = $derived(torrent.queued && !waiting);
   const mark = $derived(
     waiting
       ? { icon: 'disk', word: 'Waiting for disk space' }
-      : (marks[torrent.state] ?? marks.paused)
+      : queued
+        ? { icon: 'history', word: 'Queued' }
+        : (marks[torrent.state] ?? marks.paused)
   );
   // Out of the engine until its files have moved, so nothing can act on it.
   const moving = $derived(torrent.state === 'moving');
@@ -57,6 +60,9 @@
     if (!torrent.has_metadata) return 'Fetching details from the swarm';
     const reached = `${percent(torrent.progress)} of ${bytes(torrent.total_bytes)}`;
     if (waiting) return `${reached}  ·  carries on when there is room`;
+    if (queued) {
+      return `${reached}  ·  ${torrent.finished ? 'seeds' : 'starts'} when a slot frees up`;
+    }
     const parts = [
       reached,
       torrent.peers_live === 1 ? '1 peer' : `${torrent.peers_live} peers`
@@ -84,7 +90,7 @@
 <!-- Key events bubble to the grid, which owns the roving tabindex. -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <div
-  class={[`row ${torrent.state}`, { selected, waiting }]}
+  class={[`row ${torrent.state}`, { selected, waiting, queued }]}
   role="row"
   aria-selected={selected}
   tabindex={tab}
@@ -292,6 +298,7 @@
   .row.error .mark { color: var(--alarm); }
   .row.waiting .mark { color: var(--alarm); }
   .row.complete .mark { color: var(--ink-dim); }
+  .row.queued .mark { color: var(--ink-dim); }
 
   .body { min-width: 0; }
 

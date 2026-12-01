@@ -129,12 +129,7 @@ class Store {
   counts = $derived.by(() => {
     const c = { all: 0, downloading: 0, seeding: 0, paused: 0, finished: 0, issues: 0 };
     for (const t of this.torrents) {
-      c.all += 1;
-      if (t.state === 'downloading' || t.state === 'checking') c.downloading += 1;
-      if (t.state === 'seeding') c.seeding += 1;
-      if (t.state === 'paused' || t.state === 'complete') c.paused += 1;
-      if (t.finished) c.finished += 1;
-      if (t.state === 'error' || t.waiting_for_space) c.issues += 1;
+      for (const key of FILTERS) if (inFilter(t, key)) c[key] += 1;
     }
     return c;
   });
@@ -142,22 +137,8 @@ class Store {
   visible = $derived.by(() => {
     const q = this.query.trim().toLowerCase();
     const isSearch = q.length > 0 && !looksLikeSource(q);
-    let list = this.torrents.filter((t) => {
-      switch (this.filter) {
-        case 'downloading':
-          return t.state === 'downloading' || t.state === 'checking';
-        case 'seeding':
-          return t.state === 'seeding';
-        case 'paused':
-          return t.state === 'paused' || t.state === 'complete';
-        case 'finished':
-          return t.finished;
-        case 'issues':
-          return t.state === 'error' || t.waiting_for_space;
-        default:
-          return true;
-      }
-    });
+    const filter = this.filter;
+    let list = this.torrents.filter((t) => inFilter(t, filter));
     if (isSearch) list = list.filter((t) => t.name.toLowerCase().includes(q));
 
     const dir = this.sortDir === 'asc' ? 1 : -1;
@@ -521,6 +502,26 @@ class Store {
       if (this.cursor === null) this.inspectorOpen = false;
     }
     if (this.anchor !== null && !kept.has(this.anchor)) this.anchor = this.cursor;
+  }
+}
+
+const FILTERS: Filter[] = ['all', 'downloading', 'seeding', 'paused', 'finished', 'issues'];
+
+/** A queued torrent counts with the ones waiting for the same kind of slot. */
+export function inFilter(t: TorrentRow, filter: Filter): boolean {
+  switch (filter) {
+    case 'downloading':
+      return t.state === 'downloading' || t.state === 'checking' || (t.queued && !t.finished);
+    case 'seeding':
+      return t.state === 'seeding' || (t.queued && t.finished);
+    case 'paused':
+      return (t.state === 'paused' || t.state === 'complete') && !t.queued;
+    case 'finished':
+      return t.finished;
+    case 'issues':
+      return t.state === 'error' || t.waiting_for_space;
+    default:
+      return true;
   }
 }
 

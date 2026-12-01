@@ -28,7 +28,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0.11,
     has_metadata: true,
     stopped: false,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 2,
@@ -54,7 +55,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0.02,
     has_metadata: true,
     stopped: false,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 3,
@@ -80,7 +82,8 @@ export const torrents: TorrentRow[] = [
     ratio: 4.29,
     has_metadata: true,
     stopped: false,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 4,
@@ -106,7 +109,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0.41,
     has_metadata: true,
     stopped: false,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 5,
@@ -132,7 +136,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0,
     has_metadata: true,
     stopped: false,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 6,
@@ -158,7 +163,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0.02,
     has_metadata: true,
     stopped: true,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 7,
@@ -184,7 +190,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0,
     has_metadata: false,
     stopped: false,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 8,
@@ -210,7 +217,8 @@ export const torrents: TorrentRow[] = [
     ratio: 1.42,
     has_metadata: true,
     stopped: true,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 9,
@@ -236,7 +244,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0.03,
     has_metadata: true,
     stopped: true,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
   },
   {
     id: 10,
@@ -262,7 +271,8 @@ export const torrents: TorrentRow[] = [
     ratio: 0.04,
     has_metadata: true,
     stopped: true,
-    waiting_for_space: true
+    waiting_for_space: true,
+    queued: false
   },
   {
     id: 11,
@@ -288,7 +298,35 @@ export const torrents: TorrentRow[] = [
     ratio: 0,
     has_metadata: true,
     stopped: false,
-    waiting_for_space: false
+    waiting_for_space: false,
+    queued: false
+  },
+  {
+    id: 12,
+    info_hash: '13579bdf13579bdf13579bdf13579bdf13579bdf',
+    name: 'Sintel (2010) open movie 1080p',
+    state: 'paused',
+    error: null,
+    progress: 0.08,
+    progress_bytes: 96 * MB,
+    total_bytes: 1.2 * GB,
+    uploaded_bytes: 0,
+    download_speed: 0,
+    upload_speed: 0,
+    eta_seconds: null,
+    peers_live: 0,
+    peers_connecting: 0,
+    peers_queued: 0,
+    peers_seen: 23,
+    finished: false,
+    output_folder: '/home/you/Downloads',
+    tracker_count: 14,
+    private: false,
+    ratio: 0,
+    has_metadata: true,
+    stopped: true,
+    waiting_for_space: false,
+    queued: true
   }
 ];
 

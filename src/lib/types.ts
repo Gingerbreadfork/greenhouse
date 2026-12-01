@@ -33,6 +33,8 @@ export interface TorrentRow {
   stopped: boolean;
   /** Paused until the disk it downloads to has room again. */
   waiting_for_space: boolean;
+  /** Held by the limit on active downloads or seeds, not paused by hand. */
+  queued: boolean;
   /** Marked private in its metainfo, so only its own trackers announce it. */
   private: boolean;
 }

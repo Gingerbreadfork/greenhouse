@@ -59,6 +59,19 @@ describe('store', () => {
     store.clearSelection();
   });
 
+  it('files a queued torrent with the ones waiting for the same slot', () => {
+    const queued = store.torrents.find((t) => t.queued)!;
+    expect(queued.finished).toBe(false);
+
+    store.filter = 'downloading';
+    expect(store.visible).toContain(queued);
+    store.filter = 'paused';
+    expect(store.visible).not.toContain(queued);
+    store.filter = 'issues';
+    expect(store.visible).not.toContain(queued);
+    store.filter = 'all';
+  });
+
   it('applies a settings patch and the chrome that goes with it', async () => {
     await store.patchSettings({ accent: 'brass', compact: true });
     expect(store.settings?.accent).toBe('brass');

@@ -51,6 +51,18 @@ describe('TorrentRow', () => {
     expect(screen.queryByLabelText(`Resume ${paused.name}`)).not.toBeNull();
   });
 
+  it('tells a queued torrent from one paused by hand', () => {
+    const paused = { ...first('paused'), waiting_for_space: false, queued: false };
+    const queued = show({ ...paused, queued: true });
+    expect(queued.container.textContent).toContain('Queued');
+    expect(queued.container.textContent).toContain('starts when a slot frees up');
+    expect(queued.container.textContent).not.toContain('Paused');
+    queued.unmount();
+
+    const seed = show({ ...first('complete'), queued: true });
+    expect(seed.container.textContent).toContain('seeds when a slot frees up');
+  });
+
   it('has nothing to press while its files are moved', () => {
     const { container } = show({ ...first('seeding'), state: 'moving', output_folder: '/films' });
     expect(container.querySelector<HTMLElement>('.actions')?.hidden).toBe(true);

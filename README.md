@@ -111,7 +111,8 @@ click, then pause, resume, add trackers to, or remove them together. Removing
 without deleting files can be undone straight from the notification.
 
 **Queue.** Download a few at a time and seed a few at a time; the rest wait
-their turn. Torrents you paused yourself are never touched by the queue.
+their turn and say so in the list. Torrents you paused yourself are never
+touched by the queue.
 
 **Seeding limits.** Stop seeding at a ratio, after a number of hours, or
 whichever comes first. Upload totals are kept across restarts, so the ratio

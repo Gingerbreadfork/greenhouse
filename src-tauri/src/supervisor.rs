@@ -834,6 +834,7 @@ mod tests {
             private: false,
             stopped: !matches!(state, "downloading" | "seeding" | "checking"),
             waiting_for_space: false,
+            queued: false,
             downloaded_now: 0,
         }
     }

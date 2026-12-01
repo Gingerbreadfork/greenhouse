@@ -286,8 +286,12 @@ pub fn rows_with_totals(state: &AppState) -> Vec<TorrentRow> {
     rows.extend(away);
     state.seeding.lock().overlay(&mut rows);
     let short_of_space = state.disk_paused.lock();
+    let waiting_its_turn = state.queue_paused.lock();
     for row in &mut rows {
         row.waiting_for_space = row.state == "paused" && short_of_space.contains(&row.info_hash);
+        row.queued = !row.waiting_for_space
+            && matches!(row.state.as_str(), "paused" | "complete")
+            && waiting_its_turn.contains(&row.info_hash);
     }
     rows
 }
@@ -3463,6 +3467,10 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+
+            let listed = rows_with_totals(&state);
+            let queued = |id: usize| listed.iter().find(|r| r.id == id).unwrap().queued;
+            assert!(queued(held) && !queued(mine));
 
             let rows = engine::collect_rows(&state.session());
             let mut supervisor = crate::supervisor::Supervisor::default();

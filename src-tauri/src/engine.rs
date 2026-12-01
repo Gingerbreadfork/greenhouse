@@ -299,6 +299,9 @@ pub struct TorrentRow {
     pub stopped: bool,
     /// Paused until the disk it downloads to has room again.
     pub waiting_for_space: bool,
+    /// Stopped by the queue until one of the running ones makes room.
+    #[serde(default)]
+    pub queued: bool,
     /// Bytes downloaded and verified since it last started.
     #[serde(skip)]
     pub downloaded_now: u64,
@@ -396,6 +399,7 @@ pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
                         TorrentStatsState::Paused | TorrentStatsState::Error => true,
                     },
                     waiting_for_space: false,
+                    queued: false,
                     downloaded_now: live
                         .map(|l| l.snapshot.downloaded_and_checked_bytes)
                         .unwrap_or_default(),
