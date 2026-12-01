@@ -67,6 +67,13 @@
     return `In use. Updated ${when}, ${bytes(blocklist.bytes)}.`;
   });
 
+  /** A downloaded copy is waiting for the engine to restart and load it. */
+  const blocklistWaiting = $derived(
+    !!settings.blocklist_url &&
+      !!blocklist?.updated_at &&
+      (!blocklist.active || (blocklist.loaded_at ?? 0) < blocklist.updated_at)
+  );
+
   async function updateBlocklist() {
     fetchingBlocklist = true;
     try {
@@ -401,7 +408,7 @@
 
   <section class="group">
     <h2>Network</h2>
-    {#if store.engineStale}
+    {#if store.engineStale || blocklistWaiting}
       <p class="banner">
         <Icon name="alert" size={13} />
         <span>Not in use yet. Applying restarts the engine, which pauses transfers for a moment.</span>

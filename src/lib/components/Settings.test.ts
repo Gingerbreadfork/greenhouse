@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import Settings from './Settings.svelte';
 import { store } from '../store.svelte';
+import { api } from '../api';
 
 beforeAll(() => store.init());
 
@@ -38,5 +39,37 @@ describe('Settings', () => {
 
     await fireEvent.change(field, { target: { value: '' } });
     await vi.waitFor(() => expect(store.settings?.min_free_space_mb).toBe(0));
+  });
+
+  it('offers to apply a blocklist that was downloaded again', async () => {
+    store.settings!.blocklist_url = 'https://example.org/list.gz';
+    vi.spyOn(api, 'restartEngine').mockResolvedValueOnce({
+      bound_interface: null,
+      blocklist_active: true,
+      warnings: []
+    });
+    await store.restartEngine();
+    expect(store.engineStale).toBe(false);
+
+    const now = Math.floor(Date.now() / 1000);
+    vi.spyOn(api, 'blocklistStatus').mockResolvedValueOnce({
+      active: true,
+      updated_at: now - 60,
+      loaded_at: now - 60,
+      bytes: 1000
+    });
+    render(Settings);
+    await vi.waitFor(() => expect(screen.getByText(/In use/)).toBeTruthy());
+    expect(screen.queryByText('Apply now')).toBeNull();
+
+    vi.spyOn(api, 'refreshBlocklist').mockResolvedValueOnce({
+      active: true,
+      updated_at: now,
+      loaded_at: now - 60,
+      bytes: 1000
+    });
+    await fireEvent.click(screen.getByText('Update now'));
+    await vi.waitFor(() => expect(screen.getByText('Apply now')).toBeTruthy());
+    store.settings!.blocklist_url = '';
   });
 });
