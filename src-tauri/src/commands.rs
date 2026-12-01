@@ -432,6 +432,29 @@ pub fn blocklist_status(state: tauri::State<'_, AppState>) -> BlocklistStatus {
     blocklist_status_of(&state)
 }
 
+/// The most a blocklist may weigh.
+const BLOCKLIST_LIMIT: usize = 512 * 1024 * 1024;
+
+/// The most a tracker list or a feed may weigh.
+pub const TEXT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Reads a response, giving up once it is larger than `limit`, so a wrong
+/// address cannot fill the memory.
+pub async fn body_up_to(mut response: reqwest::Response, limit: usize) -> CmdResult<Vec<u8>> {
+    let too_big = || "that address sent far more than was expected".to_string();
+    if response.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(err)? {
+        if body.len() + chunk.len() > limit {
+            return Err(too_big());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Fetches the blocklist named in the settings into the copy the engine reads
 /// when it starts. With no URL set, the copy is removed.
 pub async fn download_blocklist(state: &AppState) -> CmdResult<()> {
@@ -451,7 +474,7 @@ pub async fn download_blocklist(state: &AppState) -> CmdResult<()> {
     if !response.status().is_success() {
         return Err(format!("the server replied {}", response.status()));
     }
-    let body = response.bytes().await.map_err(err)?;
+    let body = body_up_to(response, BLOCKLIST_LIMIT).await?;
     if body.is_empty() {
         return Err("that address returned an empty list".into());
     }
@@ -1637,8 +1660,8 @@ pub async fn fetch_tracker_list(
     if !response.status().is_success() {
         return Err(format!("the server replied {}", response.status()));
     }
-    let body = response.text().await.map_err(err)?;
-    let list = torrentsrc::parse_tracker_blob(&body);
+    let body = body_up_to(response, TEXT_LIMIT).await?;
+    let list = torrentsrc::parse_tracker_blob(&String::from_utf8_lossy(&body));
     if list.is_empty() {
         return Err("no tracker URLs found at that address".into());
     }
@@ -4075,6 +4098,22 @@ mod tests {
             let added = add_file_with_defaults(&state, "a".into(), torrent).await.unwrap();
 
             assert_eq!(added.tracker_count, 1);
+        });
+    }
+
+    #[test]
+    fn a_reply_that_is_too_large_is_given_up_on() {
+        tauri::async_runtime::block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let router = axum::Router::new()
+                .route("/list", axum::routing::get(|| async { "x".repeat(4096) }));
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            let fetch = || reqwest::get(format!("http://127.0.0.1:{port}/list"));
+
+            let whole = body_up_to(fetch().await.unwrap(), 4096).await.unwrap();
+            assert_eq!(whole.len(), 4096);
+            assert!(body_up_to(fetch().await.unwrap(), 4095).await.is_err());
         });
     }
 

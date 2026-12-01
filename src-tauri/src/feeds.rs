@@ -9,7 +9,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, Runtime};
 
-use crate::commands::{queue_with_defaults, AppState};
+use crate::commands::{body_up_to, queue_with_defaults, AppState, TEXT_LIMIT};
 use crate::torrentsrc::looks_like_source;
 
 /// Seen items kept per feed, so a long-lived feed does not grow without end.
@@ -427,7 +427,8 @@ pub async fn check<R: Runtime>(app: &tauri::AppHandle<R>, feed: &Feed) -> FeedSt
         if !response.status().is_success() {
             return Err(format!("the server replied {}", response.status()));
         }
-        parse_feed(&response.text().await.map_err(|e| e.to_string())?)
+        let body = body_up_to(response, TEXT_LIMIT).await?;
+        parse_feed(&String::from_utf8_lossy(&body))
     }
     .await;
 
