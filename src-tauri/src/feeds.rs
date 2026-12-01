@@ -367,6 +367,20 @@ impl FeedsState {
         Some(item.clone())
     }
 
+    /// Takes back the mark on an item whose add came to nothing, so it can be
+    /// picked again and no longer stands in for its episode.
+    fn release(&mut self, feed_id: &str, guid: &str) -> bool {
+        let Some(seen) = self.seen.get_mut(feed_id).and_then(|items| items.get_mut(guid)) else {
+            return false;
+        };
+        seen.added = false;
+        let listed = self.status.get_mut(feed_id).map(|status| &mut status.items);
+        if let Some(item) = listed.and_then(|items| items.iter_mut().find(|i| i.guid == guid)) {
+            item.added = false;
+        }
+        true
+    }
+
     /// Starts over for every feed whose address changed, so its next fetch
     /// only takes note of what is there.
     pub fn start_over(&mut self, was: &[Feed], now: &[Feed], file: &Path) {
@@ -435,7 +449,11 @@ pub async fn check<R: Runtime>(app: &tauri::AppHandle<R>, feed: &Feed) -> FeedSt
     };
     for item in to_add {
         let origin = Some(format!("Added from the feed {}", feed.name));
-        let _ = queue_with_defaults(app, item.link, Some(item.title), download_dir(feed), origin);
+        let from = Some((feed.id.clone(), item.guid.clone()));
+        let dir = download_dir(feed);
+        if queue_with_defaults(app, item.link, Some(item.title), dir, origin, from).is_err() {
+            release_item(&state, &feed.id, &item.guid);
+        }
     }
     let status = state.feeds.lock().status.get(&feed.id).cloned();
     status.unwrap_or_default()
@@ -457,7 +475,17 @@ pub fn add_item<R: Runtime>(
         item
     };
     let origin = Some(format!("Picked from the feed {}", feed.name));
-    queue_with_defaults(app, item.link, Some(item.title), download_dir(feed), origin)
+    let from = Some((feed.id.clone(), guid.to_string()));
+    queue_with_defaults(app, item.link, Some(item.title), download_dir(feed), origin, from)
+        .inspect_err(|_| release_item(&state, &feed.id, guid))
+}
+
+/// Unmarks a feed item whose add failed or was called off.
+pub fn release_item(state: &AppState, feed_id: &str, guid: &str) {
+    let mut feeds = state.feeds.lock();
+    if feeds.release(feed_id, guid) {
+        feeds.save(&state.paths.feeds_file());
+    }
 }
 
 /// Checks each enabled feed when its turn comes round.
@@ -594,6 +622,34 @@ mod tests {
         assert_eq!(episode_key("[Group] Show Name - 12.5 [1080p]"), None);
         assert_eq!(episode_key("Film (2024) 1920x1080"), None);
         assert_eq!(episode_key("S01E02"), None);
+    }
+
+    #[test]
+    fn an_item_whose_add_failed_can_be_added_again() {
+        let mut state = FeedsState::default();
+        let mut wanted = feed("", "");
+        wanted.episode_filter = true;
+        state.absorb(&wanted, &[]);
+        let item = |guid: &str, title: &str| FeedItem {
+            guid: guid.into(),
+            title: title.into(),
+            link: format!("https://site.example/{guid}.torrent"),
+            published: None,
+        };
+        let first = [item("a", "Show S01E03 1080p-A")];
+        assert_eq!(state.absorb(&wanted, &first).len(), 1);
+
+        assert!(state.release("f", "a"));
+        assert!(!state.status["f"].items[0].added);
+        assert!(!state.release("f", "never seen"));
+
+        // It is not fetched again on its own, but another copy is taken.
+        assert!(state.absorb(&wanted, &first).is_empty());
+        let other = [item("a", "Show S01E03 1080p-A"), item("b", "Show.S01E03.720p-B")];
+        let added = state.absorb(&wanted, &other);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].guid, "b");
+        assert!(state.take_item("f", "a").is_some());
     }
 
     #[test]

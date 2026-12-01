@@ -81,6 +81,8 @@ pub struct Queued {
     pub since: SystemTime,
     /// What asked for this add, when it was not you in the add sheet.
     pub origin: Option<String>,
+    /// The feed and item this add came from.
+    pub feed_item: Option<(String, String)>,
 }
 
 /// A queued add as it is kept on disk between runs.
@@ -95,6 +97,8 @@ struct QueuedRecord {
     queued_at: u64,
     #[serde(default)]
     origin: Option<String>,
+    #[serde(default)]
+    feed_item: Option<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -884,6 +888,7 @@ pub fn queue_with_defaults<R: tauri::Runtime>(
     name: Option<String>,
     download_dir: Option<String>,
     origin: Option<String>,
+    feed_item: Option<(String, String)>,
 ) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let mut entry = staged_from_text(&source)?;
@@ -906,6 +911,7 @@ pub fn queue_with_defaults<R: tauri::Runtime>(
         request,
         since: SystemTime::now(),
         origin,
+        feed_item,
     });
     {
         let mut staged = state.staged.lock();
@@ -1107,6 +1113,9 @@ async fn run_queued<R: tauri::Runtime>(
             let _ = app.emit("greenhouse://added", added);
         }
         Err(error) => {
+            if let Some((feed, item)) = &queued.feed_item {
+                feeds::release_item(state, feed, item);
+            }
             let name = state.staged.lock().remove(token).and_then(|s| s.name);
             let title = name.clone().unwrap_or_else(|| "A magnet link".into());
             activity::record(app, "failed", title, Some(error.clone()));
@@ -1164,15 +1173,18 @@ pub async fn resolve_staged<R: tauri::Runtime>(
 /// Drops a staged source, stopping its lookup and any add waiting on it.
 #[tauri::command]
 pub fn discard_staged(state: tauri::State<'_, AppState>, token: String) {
-    let was_queued = {
+    let queued = {
         let mut staged = state.staged.lock();
         let removed = staged.remove(&token);
         if let Some(lookup) = state.resolving.lock().remove(&token) {
             lookup.task.abort();
         }
-        removed.is_some_and(|s| s.queued.is_some())
+        removed.and_then(|s| s.queued)
     };
-    if was_queued {
+    if let Some(queued) = queued {
+        if let Some((feed, item)) = &queued.feed_item {
+            feeds::release_item(&state, feed, item);
+        }
         save_queue(&state);
     }
 }
@@ -1197,6 +1209,7 @@ fn save_queue(state: &AppState) {
                     .unwrap_or_default()
                     .as_secs(),
                 origin: queued.origin.clone(),
+                feed_item: queued.feed_item.clone(),
             })
         })
         .collect();
@@ -1235,6 +1248,7 @@ pub fn restore_queue<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                     request: CommitRequest { token: token.clone(), ..record.request },
                     since: UNIX_EPOCH + Duration::from_secs(record.queued_at),
                     origin: record.origin,
+                    feed_item: record.feed_item,
                 }),
             },
         );
@@ -1326,6 +1340,7 @@ pub async fn commit_staged<R: tauri::Runtime>(
                 request: request.clone(),
                 since: SystemTime::now(),
                 origin: None,
+                feed_item: None,
             });
             ensure_resolving(&app, &state, &token);
             Err(result)
