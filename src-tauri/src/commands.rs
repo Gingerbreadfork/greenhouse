@@ -975,6 +975,7 @@ async fn resolve(
         .or_else(|| staged.name.clone());
     out.info_hash = Some(listed.info_hash.as_string());
     out.files = files;
+    out.trackers = torrentsrc::merge_trackers(&[&staged.trackers, &torrentsrc::announced(&bytes)]);
     out.bytes = Some(bytes);
     out.resolved = true;
     out.private = listed.info.info().private;
@@ -1503,7 +1504,7 @@ async fn commit_resolved(
         name: handle
             .name()
             .unwrap_or_else(|| handle.info_hash().as_string()),
-        tracker_count: trackers.len(),
+        tracker_count: handle.shared().trackers.len(),
         pending: false,
         already,
     })
@@ -2315,6 +2316,7 @@ mod tests {
                 let resolved = resolve(&state.session(), &staged, &[]).await.unwrap();
                 assert_eq!(resolved.private, private);
                 assert_eq!(resolved.files.len(), 1);
+                assert_eq!(resolved.trackers, ["udp://a:1/announce"]);
             }
         });
     }
@@ -3840,6 +3842,26 @@ mod tests {
             assert!(destination.join("a.bin").exists() && destination.join("b.bin").exists());
             assert!(!staging.exists());
             assert!(state.pending_moves.lock().is_empty());
+        });
+    }
+
+    /// A torrent's own trackers count, whether or not any pack is attached.
+    #[test]
+    fn an_add_counts_the_trackers_the_file_came_with() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("own-trackers", false).await;
+            let state = app.state::<AppState>();
+            let root = PathBuf::from(state.settings.read().download_dir.clone())
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            state.settings.write().start_paused = true;
+            let own = "udp://127.0.0.1:1/announce";
+            let torrent = make_torrent(&root, "payload", b"some bytes", &[own]).await;
+
+            let added = add_file_with_defaults(&state, "a".into(), torrent).await.unwrap();
+
+            assert_eq!(added.tracker_count, 1);
         });
     }
 
