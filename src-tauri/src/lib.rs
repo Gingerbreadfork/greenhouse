@@ -16,6 +16,7 @@ mod trackercheck;
 mod watch;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,8 +41,8 @@ pub fn run() {
     activation::stash_launch_token();
 
     let mut single_instance =
-        tauri_plugin_single_instance::Builder::new().callback(|app, argv, _cwd| {
-            let args = launch_arguments(argv.into_iter().skip(1));
+        tauri_plugin_single_instance::Builder::new().callback(|app, argv, cwd| {
+            let args = launch_arguments(argv.into_iter().skip(1), Path::new(&cwd));
             if !args.is_empty() {
                 let _ = app.emit("greenhouse://open", args);
             }
@@ -110,6 +111,7 @@ pub fn run() {
             let disk_paused = supervisor::Holds::load(paths.disk_paused_file());
             let pending_moves = settings::PendingMoves::load(paths.pending_moves_file());
             let unfinished_moves = supervisor::MoveJournal::load(paths.moving_file());
+            let cwd = std::env::current_dir().unwrap_or_default();
 
             app.manage(AppState {
                 engine,
@@ -130,7 +132,7 @@ pub fn run() {
                 stream,
                 startup_warnings,
                 settings_problem,
-                launch_arguments: Mutex::new(launch_arguments(std::env::args().skip(1))),
+                launch_arguments: Mutex::new(launch_arguments(std::env::args().skip(1), &cwd)),
             });
 
             background::sync_tray(app.handle(), background::keeps_running(app.handle()));
@@ -263,8 +265,61 @@ fn refresh_stale_blocklist(app: tauri::AppHandle) {
 }
 
 /// Magnet links and .torrent paths passed on the command line, e.g. when the
-/// app is registered as the system handler.
-fn launch_arguments(args: impl Iterator<Item = String>) -> Vec<String> {
+/// app is registered as the system handler. Files come out as full paths.
+fn launch_arguments(args: impl Iterator<Item = String>, cwd: &Path) -> Vec<String> {
     args.filter(|a| !a.starts_with('-') && !a.is_empty())
+        .map(|arg| local_path(&arg, cwd).unwrap_or(arg))
         .collect()
+}
+
+/// The full path of a file given as a `file:` address, which is how a
+/// desktop hands one over, or relative to the folder of the launch. None for
+/// links, info hashes and paths that are already full.
+fn local_path(arg: &str, cwd: &Path) -> Option<String> {
+    let path = if arg.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+        url::Url::parse(arg).ok()?.to_file_path().ok()?
+    } else if torrentsrc::looks_like_source(arg) || Path::new(arg).is_absolute() {
+        return None;
+    } else {
+        cwd.join(arg)
+    };
+    Some(path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_arguments_name_files_by_their_full_path() {
+        let cwd = std::env::temp_dir().join("gh-launch");
+        let magnet = "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862";
+        let hash = "cab507494d02ebb1178b38f2e9d7be299c86b862";
+        let full = cwd.join("already full.torrent").to_string_lossy().into_owned();
+        let address = url::Url::from_file_path(cwd.join("my file.torrent")).unwrap();
+        assert!(address.as_str().contains("my%20file"));
+
+        let given = [
+            "--hidden".to_string(),
+            String::new(),
+            magnet.to_string(),
+            hash.to_string(),
+            "https://site.example/a.torrent".to_string(),
+            full.clone(),
+            address.to_string(),
+            "beside.torrent".to_string(),
+        ];
+        let name = |file: &str| cwd.join(file).to_string_lossy().into_owned();
+        assert_eq!(
+            launch_arguments(given.into_iter(), &cwd),
+            vec![
+                magnet.to_string(),
+                hash.to_string(),
+                "https://site.example/a.torrent".to_string(),
+                full,
+                name("my file.torrent"),
+                name("beside.torrent"),
+            ]
+        );
+    }
 }
