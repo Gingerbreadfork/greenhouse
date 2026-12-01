@@ -14,7 +14,8 @@
     torrentId: number;
     isPrivate?: boolean;
     trackers: string[];
-    onapplied: (newId: number) => void;
+    /** Called with the list just saved. */
+    onapplied: (saved: string[]) => void;
   } = $props();
 
   let staged = $state<string[]>([]);
@@ -72,9 +73,11 @@
   async function save() {
     applying = true;
     try {
-      const result = await api.applyTrackers(torrentId, draft, true);
+      const saved = draft;
+      const result = await api.applyTrackers(torrentId, saved, true);
       store.toast(`Trackers saved · ${result.tracker_count} on this torrent`, 'good');
-      onapplied(result.id);
+      onapplied(saved);
+      reset();
     } catch (e) {
       store.toast('Could not update the trackers', 'bad', String(e));
     } finally {

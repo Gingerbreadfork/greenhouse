@@ -434,7 +434,7 @@
         onpick={pickFiles}
       />
       {#if store.inspectorOpen && store.selected}
-        {#key store.selected.id}
+        {#key store.selected.info_hash}
           <Inspector torrent={store.selected} bind:tab={inspectorTab} />
         {/key}
       {/if}

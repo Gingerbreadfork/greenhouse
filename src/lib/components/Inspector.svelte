@@ -276,9 +276,10 @@
         torrentId={torrent.id}
         isPrivate={torrent.private}
         trackers={detail?.trackers ?? []}
-        onapplied={(newId) => {
-          store.selectOnly(newId);
-          detail = null;
+        onapplied={(saved) => {
+          // The torrent comes back under a new id, which the store follows.
+          if (detail) detail = { ...detail, trackers: saved };
+          void store.refresh();
         }}
       />
     {:else if tab === 'peers'}

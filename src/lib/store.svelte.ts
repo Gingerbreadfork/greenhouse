@@ -207,16 +207,15 @@ class Store {
       this.toast('Your settings could not be read', 'bad', boot.settings_problem);
     }
     this.applyChrome();
-    this.torrents = await api.listTorrents();
+    this.take(await api.listTorrents());
     this.ready = true;
 
     await listen<{ torrents: TorrentRow[]; pending: PendingAdd[]; session: SessionSummary }>(
       'greenhouse://tick',
       (event) => {
-        this.torrents = event.payload.torrents;
+        this.take(event.payload.torrents);
         this.pending = event.payload.pending;
         this.session = event.payload.session;
-        this.pruneSelection();
         this.recordActivity(
           event.payload.session.download_speed,
           event.payload.session.upload_speed
@@ -419,7 +418,33 @@ class Store {
   }
 
   async refresh() {
-    this.torrents = await api.listTorrents();
+    this.take(await api.listTorrents());
+  }
+
+  /** Takes a new snapshot of the list, keeping the selection on the same torrents. */
+  private take(next: TorrentRow[]) {
+    const before = this.torrents;
+    this.torrents = next;
+    this.followIds(before, next);
+    this.keepSelectionIn(next);
+  }
+
+  /**
+   * The engine gives a torrent a new id when it adds it again, as after a
+   * tracker change or a finished move, so selected ids follow the info hash.
+   */
+  private followIds(before: TorrentRow[], next: TorrentRow[]) {
+    const hashOf = new Map(before.map((t) => [t.id, t.info_hash]));
+    const idOf = new Map(next.map((t) => [t.info_hash, t.id]));
+    const follow = (id: number) => {
+      const hash = hashOf.get(id);
+      return hash === undefined ? id : (idOf.get(hash) ?? id);
+    };
+    if (this.selection.some((id) => follow(id) !== id)) {
+      this.selection = [...new Set(this.selection.map(follow))];
+    }
+    if (this.cursor !== null) this.cursor = follow(this.cursor);
+    if (this.anchor !== null) this.anchor = follow(this.anchor);
   }
 
   // ------------------------------------------------------------- selection
@@ -485,16 +510,17 @@ class Store {
     this.inspectorOpen = false;
   }
 
-  /** Drops ids that are no longer in the session. */
-  private pruneSelection() {
-    const live = new Set(this.torrents.map((t) => t.id));
-    if (this.selection.some((id) => !live.has(id))) {
-      this.selection = this.selection.filter((id) => live.has(id));
+  /** Drops selected ids that are not among these torrents. */
+  private keepSelectionIn(torrents: TorrentRow[]) {
+    const kept = new Set(torrents.map((t) => t.id));
+    if (this.selection.some((id) => !kept.has(id))) {
+      this.selection = this.selection.filter((id) => kept.has(id));
     }
-    if (this.cursor !== null && !live.has(this.cursor)) {
+    if (this.cursor !== null && !kept.has(this.cursor)) {
       this.cursor = this.selection.at(-1) ?? null;
       if (this.cursor === null) this.inspectorOpen = false;
     }
+    if (this.anchor !== null && !kept.has(this.anchor)) this.anchor = this.cursor;
   }
 }
 

@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import pkg from '../../package.json';
 import { api } from './api';
 import { store } from './store.svelte';
+import { listeners } from '../../preview/mocks/core';
 import { restarts } from '../../preview/mocks/process';
 import { installed, offer } from '../../preview/mocks/updater';
 
@@ -26,6 +27,36 @@ describe('store', () => {
     store.filter = 'issues';
     expect(store.visible).toContain(waiting[0]);
     store.filter = 'all';
+  });
+
+  it('keeps a selection on a torrent the engine gives a new id', () => {
+    const tick = (torrents: typeof store.torrents) =>
+      listeners.get('greenhouse://tick')?.({
+        payload: { torrents, pending: [], session: store.session }
+      });
+    const before = store.torrents;
+    const [first, second] = before;
+    store.selectOnly(first.id);
+    store.toggleSelect(second.id);
+
+    const renamed = before.map((t) => (t.id === second.id ? { ...t, id: 500 } : t));
+    tick(renamed);
+    expect(store.selection).toEqual([first.id, 500]);
+    expect(store.cursor).toBe(500);
+    expect(store.inspectorOpen).toBe(true);
+
+    // A snapshot taken before the change can still arrive late.
+    tick(before);
+    expect(store.cursor).toBe(second.id);
+    tick(renamed);
+    expect(store.cursor).toBe(500);
+
+    tick(renamed.filter((t) => t.id !== 500));
+    expect(store.selection).toEqual([first.id]);
+    expect(store.cursor).toBe(first.id);
+
+    tick(before);
+    store.clearSelection();
   });
 
   it('applies a settings patch and the chrome that goes with it', async () => {
