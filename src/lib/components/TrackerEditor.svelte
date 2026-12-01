@@ -291,7 +291,8 @@
     transition: opacity var(--fast) var(--ease);
   }
 
-  .list li:hover .drop { opacity: 1; }
+  .list li:hover .drop,
+  .list li:focus-within .drop { opacity: 1; }
   .drop:hover { background: var(--alarm); color: #fff; }
 
   .empty {
