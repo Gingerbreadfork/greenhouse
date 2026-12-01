@@ -109,6 +109,7 @@ pub fn run() {
             let queue_paused = supervisor::Holds::load(paths.queue_paused_file());
             let disk_paused = supervisor::Holds::load(paths.disk_paused_file());
             let pending_moves = settings::PendingMoves::load(paths.pending_moves_file());
+            let unfinished_moves = supervisor::MoveJournal::load(paths.moving_file());
 
             app.manage(AppState {
                 engine,
@@ -124,6 +125,7 @@ pub fn run() {
                 queue_gate: tokio::sync::Mutex::new(()),
                 pending_moves: Mutex::new(pending_moves),
                 moving: Mutex::new(HashMap::new()),
+                unfinished_moves: Mutex::new(unfinished_moves),
                 activity: Mutex::new(activity),
                 stream,
                 startup_warnings,
@@ -136,6 +138,7 @@ pub fn run() {
                 background::show(app.handle(), None);
             }
             commands::restore_queue(app.handle());
+            supervisor::resume_moves(app.handle());
             spawn_ticker(app.handle().clone());
             refresh_stale_blocklist(app.handle().clone());
             watch::spawn(app.handle().clone());

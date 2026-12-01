@@ -6,7 +6,7 @@ use librqbit::{
     Api, ListenerMode, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig,
     TorrentStats, TorrentStatsState,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::settings::{Paths, Settings};
 
@@ -271,7 +271,7 @@ pub fn kbps_to_bps(kbps: u32) -> Option<NonZeroU32> {
     NonZeroU32::new(kbps.saturating_mul(1024))
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct TorrentRow {
     pub id: usize,
     pub info_hash: String,

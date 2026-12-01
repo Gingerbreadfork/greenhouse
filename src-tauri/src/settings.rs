@@ -221,6 +221,11 @@ impl Paths {
         self.data_dir.join("incomplete.json")
     }
 
+    /// Moves that have taken their torrent out of the session.
+    pub fn moving_file(&self) -> PathBuf {
+        self.data_dir.join("moving.json")
+    }
+
     /// The record of what Greenhouse has done.
     pub fn activity_file(&self) -> PathBuf {
         self.data_dir.join("activity.json")

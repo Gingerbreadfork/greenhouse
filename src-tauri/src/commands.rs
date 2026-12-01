@@ -16,7 +16,7 @@ use crate::engine::{self, SessionSummary, TorrentDetail, TorrentRow};
 use crate::feeds::{self, FeedStatus, FeedsState};
 use crate::seeding::SeedLedger;
 use crate::stream::StreamServer;
-use crate::supervisor::Holds;
+use crate::supervisor::{Holds, MoveJournal};
 use crate::settings::{self, Paths, Settings};
 use crate::torrentsrc;
 use crate::trackercheck::{self, TrackerHealth};
@@ -43,6 +43,8 @@ pub struct AppState {
     /// Finished torrents that are out of the session while their files are
     /// moved, by info hash, as they were last seen.
     pub moving: Mutex<HashMap<String, TorrentRow>>,
+    /// The same moves as kept on disk, so quitting does not lose them.
+    pub unfinished_moves: Mutex<MoveJournal>,
     pub activity: Mutex<ActivityLog>,
     /// Serves files to a media player while they download.
     pub stream: Option<StreamServer>,
@@ -2078,6 +2080,14 @@ pub async fn forget_torrent(
 }
 
 pub async fn forget_inner(state: &AppState, id: usize) -> CmdResult<RestoreToken> {
+    let token = restore_token(state, id).await?;
+    detach(state, id).await?;
+    Ok(token)
+}
+
+/// What is needed to put a torrent back as it is now, with a copy of its
+/// metadata kept so that does not need the swarm.
+pub async fn restore_token(state: &AppState, id: usize) -> CmdResult<RestoreToken> {
     let handle = state
         .session()
         .get(id.into())
@@ -2095,16 +2105,19 @@ pub async fn forget_inner(state: &AppState, id: usize) -> CmdResult<RestoreToken
         only_files: handle.only_files(),
         paused: handle.is_paused(),
     };
-    // Keep a copy of the metadata so undo does not need the swarm.
     if let Some(bytes) = handle.metadata.load().as_ref().map(|m| m.torrent_bytes.clone()) {
         let _ = tokio::fs::write(state.paths.source_file(&token.info_hash), &bytes).await;
     }
+    Ok(token)
+}
+
+/// Takes a torrent out of the session and leaves its files.
+pub async fn detach(state: &AppState, id: usize) -> CmdResult<()> {
     state
         .session()
         .delete(id.into(), false)
         .await
-        .map_err(|e| format!("could not remove the torrent: {e}"))?;
-    Ok(token)
+        .map_err(|e| format!("could not remove the torrent: {e}"))
 }
 
 /// Puts a forgotten torrent back, files and all.
@@ -2270,6 +2283,7 @@ mod tests {
             queue_gate: tokio::sync::Mutex::new(()),
             pending_moves: Mutex::new(pending_moves),
             moving: Mutex::new(HashMap::new()),
+            unfinished_moves: Mutex::new(MoveJournal::load(root.join("moving.json"))),
             activity: Mutex::new(ActivityLog::load(root.join("activity.json"))),
             stream: None,
             startup_warnings: vec![],
@@ -3842,6 +3856,77 @@ mod tests {
             assert!(destination.join("a.bin").exists() && destination.join("b.bin").exists());
             assert!(!staging.exists());
             assert!(state.pending_moves.lock().is_empty());
+        });
+    }
+
+    /// Quitting while the files move leaves the torrent out of the session.
+    /// The next launch finishes the move and puts it back.
+    #[test]
+    fn a_move_cut_short_is_finished_at_the_next_launch() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("move-resume", false).await;
+            let state = app.state::<AppState>();
+            let root = PathBuf::from(state.settings.read().download_dir.clone())
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let partial = root.join("partial").to_string_lossy().into_owned();
+            state.settings.write().incomplete_dir = partial.clone();
+
+            let torrent = make_torrent(&root.join("made"), "Release", b"some bytes", &[]).await;
+            let staged = resolve(&state.session(), &staged_file(torrent.to_vec()), &[]).await.unwrap();
+            let staging = PathBuf::from(staging_folder(&partial, &staged));
+            std::fs::create_dir_all(&staging).unwrap();
+            for name in ["a.bin", "b.bin"] {
+                std::fs::copy(root.join("made/Release").join(name), staging.join(name)).unwrap();
+            }
+            add_file_with_defaults(&state, "a".into(), torrent).await.unwrap();
+            let mut finished = None;
+            for _ in 0..100 {
+                finished = engine::collect_rows(&state.session()).into_iter().find(|r| r.finished);
+                if finished.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let row = finished.expect("it never finished checking");
+            let destination = root.join("downloads").join("Release");
+
+            // The move gets as far as one file before Greenhouse stops.
+            let shown = TorrentRow {
+                state: "moving".into(),
+                output_folder: destination.to_string_lossy().into_owned(),
+                ..row.clone()
+            };
+            let from = row.output_folder.clone();
+            crate::supervisor::begin_move(&state, shown, from).await.expect("it did not start");
+            std::fs::create_dir_all(&destination).unwrap();
+            std::fs::rename(staging.join("a.bin"), destination.join("a.bin")).unwrap();
+            assert!(engine::collect_rows(&state.session()).is_empty());
+
+            let kept = root.join("moving.json");
+            *state.unfinished_moves.lock() = MoveJournal::load(kept.clone());
+            crate::supervisor::resume_moves(app.handle());
+            assert_eq!(rows_with_totals(&state)[0].state, "moving");
+            // The first tick of a launch keeps what belongs to a moving torrent.
+            crate::supervisor::Supervisor::default().tick(app.handle(), &state, &[]).await;
+
+            let mut last = rows_with_totals(&state);
+            for _ in 0..100 {
+                assert_eq!(last.len(), 1, "it dropped out of the list");
+                if last[0].state != "moving" && state.moving.lock().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                last = rows_with_totals(&state);
+            }
+
+            assert_eq!(PathBuf::from(&last[0].output_folder), destination);
+            assert!(destination.join("a.bin").exists() && destination.join("b.bin").exists());
+            assert!(!staging.exists());
+            assert!(state.pending_moves.lock().is_empty());
+            assert!(MoveJournal::load(kept).is_empty());
+            assert!(state.paths.source_file(&last[0].info_hash).exists());
         });
     }
 

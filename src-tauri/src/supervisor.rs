@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::activity;
-use crate::commands::{forget_inner, restore_inner, AppState, RestoreToken};
-use crate::engine::TorrentRow;
+use crate::commands::{detach, restore_inner, restore_token, AppState, RestoreToken};
+use crate::engine::{self, TorrentRow};
 use crate::settings::{self, MoveFailed, Volume};
 
 /// How often free disk space is read.
@@ -73,6 +74,55 @@ impl Holds {
 
     fn save(&self) {
         if let Ok(json) = serde_json::to_vec(&self.held) {
+            let _ = settings::write_atomic(&self.file, json);
+        }
+    }
+}
+
+/// A finished download that is out of the session while its files move.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct MoveJob {
+    /// The torrent as the list shows it meanwhile.
+    row: TorrentRow,
+    token: RestoreToken,
+    from: String,
+    to: String,
+}
+
+/// The moves under way, by info hash, kept on disk so one that was cut short
+/// is finished at the next launch.
+pub struct MoveJournal {
+    jobs: HashMap<String, MoveJob>,
+    file: PathBuf,
+}
+
+impl MoveJournal {
+    pub fn load(file: PathBuf) -> Self {
+        let jobs = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        Self { jobs, file }
+    }
+
+    fn insert(&mut self, job: MoveJob) {
+        self.jobs.insert(job.row.info_hash.clone(), job);
+        self.save();
+    }
+
+    fn remove(&mut self, info_hash: &str) {
+        if self.jobs.remove(info_hash).is_some() {
+            self.save();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    fn save(&self) {
+        if let Ok(json) = serde_json::to_vec(&self.jobs) {
             let _ = settings::write_atomic(&self.file, json);
         }
     }
@@ -289,7 +339,13 @@ impl Supervisor {
     ) {
         if !self.started {
             self.started = true;
-            let live: HashSet<&str> = rows.iter().map(|r| r.info_hash.as_str()).collect();
+            // A torrent whose files are moving is out of the session for now.
+            let moving: Vec<String> = state.moving.lock().keys().cloned().collect();
+            let live: HashSet<&str> = rows
+                .iter()
+                .map(|r| r.info_hash.as_str())
+                .chain(moving.iter().map(String::as_str))
+                .collect();
             state.seeding.lock().retain(&live);
             state.queue_paused.lock().retain(&live);
             state.disk_paused.lock().retain(&live);
@@ -489,10 +545,10 @@ impl Supervisor {
                 upload_speed: 0,
                 ..row.clone()
             };
-            let started = state.moving.lock().insert(row.info_hash.clone(), shown);
+            let started = state.moving.lock().insert(row.info_hash.clone(), shown.clone());
             if started.is_none() {
-                let task = move_one(app.clone(), row.clone(), destination.clone());
-                tauri::async_runtime::spawn(task);
+                let from = row.output_folder.clone();
+                tauri::async_runtime::spawn(move_one(app.clone(), shown, from));
             }
         }
     }
@@ -557,24 +613,79 @@ impl Supervisor {
 }
 
 /// Detaches a finished torrent, moves its files to where they belong and
-/// puts it back there.
-async fn move_one<R: Runtime>(app: AppHandle<R>, row: TorrentRow, destination: String) {
-    let state = app.state::<AppState>();
-    let from = PathBuf::from(&row.output_folder);
-    let to = PathBuf::from(&destination);
+/// puts it back there. `row` is the torrent as shown while that happens.
+async fn move_one<R: Runtime>(app: AppHandle<R>, row: TorrentRow, from: String) {
+    let hash = row.info_hash.clone();
+    match begin_move(&app.state::<AppState>(), row, from).await {
+        Some(job) => finish_move(app.clone(), job, false).await,
+        // Still in the incomplete folder, so the next tick tries again.
+        None => {
+            app.state::<AppState>().moving.lock().remove(&hash);
+        }
+    }
+}
 
-    // Still in the incomplete folder, so the next tick tries again.
-    let Ok(token) = forget_inner(&state, row.id).await else {
-        state.moving.lock().remove(&row.info_hash);
-        return;
+/// Takes a torrent out of the session for its move, noting the move on disk
+/// first so that it is not lost with the torrent if Greenhouse stops.
+pub(crate) async fn begin_move(state: &AppState, row: TorrentRow, from: String) -> Option<MoveJob> {
+    let id = row.id;
+    let token = restore_token(state, id).await.ok()?;
+    let job = MoveJob {
+        to: row.output_folder.clone(),
+        row,
+        token,
+        from,
     };
+    state.unfinished_moves.lock().insert(job.clone());
+    if detach(state, id).await.is_err() {
+        state.unfinished_moves.lock().remove(&job.row.info_hash);
+        return None;
+    }
+    Some(job)
+}
 
-    let moved = tokio::task::spawn_blocking({
-        let (from, to) = (from.clone(), to.clone());
-        move || settings::move_contents(&from, &to)
-    })
-    .await
-    .unwrap_or_else(|e| Err(MoveFailed::Stayed(anyhow::anyhow!("{e}"))));
+/// Finishes the moves that were cut short when Greenhouse last stopped. Call
+/// before the first tick, which forgets what is kept for missing torrents.
+pub fn resume_moves<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<AppState>();
+    let jobs: Vec<MoveJob> = state.unfinished_moves.lock().jobs.values().cloned().collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let live: HashSet<String> = engine::collect_rows(&state.session())
+        .into_iter()
+        .map(|r| r.info_hash)
+        .collect();
+    for job in jobs {
+        let hash = job.row.info_hash.clone();
+        // It never left the session, so the usual move takes it from here.
+        if live.contains(&hash) {
+            state.unfinished_moves.lock().remove(&hash);
+            continue;
+        }
+        state.moving.lock().insert(hash, job.row.clone());
+        tauri::async_runtime::spawn(finish_move(app.clone(), job, true));
+    }
+}
+
+/// Moves a detached torrent's files and puts it back in the session. A move
+/// that is `resumed` carries on with whatever an earlier try left behind.
+async fn finish_move<R: Runtime>(app: AppHandle<R>, job: MoveJob, resumed: bool) {
+    let state = app.state::<AppState>();
+    let MoveJob { row, token, from, to } = job;
+    let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+
+    // The folder goes last, so without it the earlier try moved everything.
+    let moved = if resumed && !from.exists() {
+        Ok(())
+    } else {
+        tokio::task::spawn_blocking({
+            let (from, to) = (from.clone(), to.clone());
+            move || settings::move_contents(&from, &to)
+        })
+        .await
+        .unwrap_or_else(|e| Err(MoveFailed::Stayed(anyhow::anyhow!("{e}"))))
+    };
 
     let restore = match moved {
         Ok(()) => {
@@ -620,6 +731,7 @@ async fn move_one<R: Runtime>(app: AppHandle<R>, row: TorrentRow, destination: S
     if retrying {
         activity::record(&app, "moved", row.name.clone(), Some("Back in the list".into()));
     }
+    state.unfinished_moves.lock().remove(&row.info_hash);
     state.moving.lock().remove(&row.info_hash);
 }
 
