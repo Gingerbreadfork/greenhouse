@@ -23,11 +23,13 @@ pub struct StreamServer {
 }
 
 impl StreamServer {
-    pub fn url(&self, torrent_id: usize, file_index: usize, file_name: &str) -> String {
+    /// The address of a file. It names the torrent by info hash, which stays
+    /// the same when the torrent is taken out of the session and put back.
+    pub fn url(&self, info_hash: &str, file_index: usize, file_name: &str) -> String {
         use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
         let name = utf8_percent_encode(file_name, NON_ALPHANUMERIC);
         format!(
-            "http://127.0.0.1:{}/{}/{torrent_id}/{file_index}/{name}",
+            "http://127.0.0.1:{}/{}/{info_hash}/{file_index}/{name}",
             self.port, self.token
         )
     }
@@ -79,14 +81,17 @@ fn requested_range(headers: &HeaderMap, len: u64) -> Result<Option<(u64, u64)>, 
 
 async fn serve(
     State(shared): State<Shared>,
-    Path((token, torrent, file, _name)): Path<(String, usize, usize, String)>,
+    Path((token, torrent, file, _name)): Path<(String, String, usize, String)>,
     headers: HeaderMap,
 ) -> Response {
     if token != shared.token {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let Ok(torrent) = librqbit::api::TorrentIdOrHash::parse(&torrent) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let api = shared.engine.get().api.clone();
-    let mut stream = match api.api_stream(torrent.into(), file).await {
+    let mut stream = match api.api_stream(torrent, file).await {
         Ok(stream) => stream,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
@@ -94,7 +99,7 @@ async fn serve(
 
     let mut out = HeaderMap::new();
     out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(mime) = api.torrent_file_mime_type(torrent.into(), file) {
+    if let Ok(mime) = api.torrent_file_mime_type(torrent, file) {
         out.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     }
 

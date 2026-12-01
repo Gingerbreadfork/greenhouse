@@ -734,7 +734,7 @@ pub async fn play_file(
             state.api().api_torrent_action_start(id.into()).await.map_err(err)?;
         }
         let server = state.stream.as_ref().ok_or("streaming could not be started")?;
-        server.url(id, file_index, &file.name)
+        server.url(&handle.info_hash().as_string(), file_index, &file.name)
     };
 
     let configured = state.settings.read().player_command.clone();
@@ -2638,16 +2638,16 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let id = match added {
+            let (id, info_hash) = match added {
                 AddTorrentResponse::Added(id, handle) => {
                     handle.wait_until_initialized().await.unwrap();
-                    id
+                    (id, handle.info_hash().as_string())
                 }
                 _ => panic!("not added"),
             };
 
             let server = crate::stream::start(state.engine.clone()).await.unwrap();
-            let url = server.url(id, 0, "film.mkv");
+            let url = server.url(&info_hash, 0, "film.mkv");
             let part = reqwest::Client::new()
                 .get(&url)
                 .header("Range", "bytes=1000-1999")
@@ -2663,8 +2663,18 @@ mod tests {
             assert_eq!(whole.bytes().await.unwrap().as_ref(), content.as_slice());
 
             let port_end = url[7..].find('/').unwrap() + 7;
-            let wrong = format!("{}/not-the-token/{id}/0/film.mkv", &url[..port_end]);
+            let wrong = format!("{}/not-the-token/{info_hash}/0/film.mkv", &url[..port_end]);
             assert_eq!(reqwest::get(&wrong).await.unwrap().status(), 404);
+
+            // The address still works once the torrent has been taken out of
+            // the session and put back, as a move or a tracker change does.
+            let token = forget_inner(&state, id).await.unwrap();
+            assert_eq!(reqwest::get(&url).await.unwrap().status(), 404);
+            let again = restore_inner(&state, token).await.unwrap();
+            assert_ne!(again, id);
+            let handle = state.session().get(again.into()).unwrap();
+            handle.wait_until_initialized().await.unwrap();
+            assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
         });
     }
 
@@ -2691,8 +2701,9 @@ mod tests {
             assert!(handle.stats().file_progress[index] < video.length, "already downloaded");
 
             let server = crate::stream::start(state.engine.clone()).await.unwrap();
+            let info_hash = handle.info_hash().as_string();
             let response = reqwest::Client::new()
-                .get(server.url(id, index, &video.name))
+                .get(server.url(&info_hash, index, &video.name))
                 .header("Range", "bytes=0-262143")
                 .send()
                 .await
