@@ -388,7 +388,10 @@ impl Supervisor {
     ) {
         let due: Vec<(&TorrentRow, String)> = {
             let settings = state.settings.read();
-            let ledger = state.seeding.lock();
+            let mut ledger = state.seeding.lock();
+            for row in rows {
+                ledger.rearm(row, &settings);
+            }
             rows.iter()
                 .filter_map(|r| Some((r, ledger.limit_reached(r, &settings)?)))
                 .collect()

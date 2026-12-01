@@ -90,16 +90,22 @@ impl SeedLedger {
             return None;
         }
         let record = self.records.get(&row.info_hash).filter(|r| !r.done)?;
-        if settings.seed_ratio_limit > 0.0
-            && ratio(record.uploaded, row.progress_bytes) >= settings.seed_ratio_limit
-        {
-            return Some(format!("Reached a ratio of {}", settings.seed_ratio_limit));
+        over_limit(record, row, settings)
+    }
+
+    /// Puts a torrent the limits stopped back under them once it is short of
+    /// every limit again, as it is after a limit is raised.
+    pub fn rearm(&mut self, row: &TorrentRow, settings: &Settings) {
+        if settings.seed_ratio_limit <= 0.0 && settings.seed_time_limit_minutes == 0 {
+            return;
         }
-        let minutes = settings.seed_time_limit_minutes;
-        if minutes > 0 && record.seeded_ms >= u64::from(minutes) * 60_000 {
-            return Some(format!("Seeded for {}", span(minutes)));
+        let Some(record) = self.records.get_mut(&row.info_hash).filter(|r| r.done) else {
+            return;
+        };
+        if over_limit(record, row, settings).is_none() {
+            record.done = false;
+            self.dirty = true;
         }
-        None
     }
 
     pub fn mark_done(&mut self, info_hash: &str) {
@@ -120,6 +126,20 @@ impl SeedLedger {
         self.records.retain(|hash, _| live.contains(hash.as_str()));
         self.dirty |= self.records.len() != before;
     }
+}
+
+/// The limit a torrent's totals have reached, if any, in words.
+fn over_limit(record: &SeedRecord, row: &TorrentRow, settings: &Settings) -> Option<String> {
+    if settings.seed_ratio_limit > 0.0
+        && ratio(record.uploaded, row.progress_bytes) >= settings.seed_ratio_limit
+    {
+        return Some(format!("Reached a ratio of {}", settings.seed_ratio_limit));
+    }
+    let minutes = settings.seed_time_limit_minutes;
+    if minutes > 0 && record.seeded_ms >= u64::from(minutes) * 60_000 {
+        return Some(format!("Seeded for {}", span(minutes)));
+    }
+    None
 }
 
 /// A length of time in the largest unit that reads naturally.
@@ -228,6 +248,26 @@ mod tests {
 
         ledger.mark_done("abc");
         assert_eq!(ledger.limit_reached(&seeding, &limits(1.5, 1)), None);
+    }
+
+    /// Resumed by hand it is left alone, until a limit is raised past it.
+    #[test]
+    fn a_raised_limit_applies_to_a_torrent_stopped_by_the_old_one() {
+        let mut ledger = SeedLedger::default();
+        ledger.record(&row("seeding", 1500), 60_000);
+        ledger.mark_done("abc");
+        let seeding = row("seeding", 1500);
+
+        for same in [limits(1.5, 0), limits(0.0, 1), limits(3.0, 1), limits(0.0, 0)] {
+            ledger.rearm(&seeding, &same);
+            assert!(ledger.records["abc"].done);
+        }
+
+        ledger.rearm(&seeding, &limits(2.0, 0));
+        assert!(!ledger.records["abc"].done);
+        assert_eq!(ledger.limit_reached(&seeding, &limits(2.0, 0)), None);
+        ledger.record(&row("seeding", 2000), 900);
+        assert!(ledger.limit_reached(&row("seeding", 2000), &limits(2.0, 0)).is_some());
     }
 
     #[test]
