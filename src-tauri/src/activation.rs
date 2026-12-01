@@ -33,7 +33,8 @@ pub fn take_launch_token() -> Option<String> {
 /// allows it and ends the launch's busy cursor.
 #[cfg(target_os = "linux")]
 pub fn present<R: Runtime>(window: &WebviewWindow<R>, token: Option<String>) {
-    use gtk::prelude::GtkWindowExt;
+    use gtk::gdk::prelude::DisplayExtManual;
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
 
     let target = window.clone();
     let _ = window.run_on_main_thread(move || {
@@ -41,7 +42,14 @@ pub fn present<R: Runtime>(window: &WebviewWindow<R>, token: Option<String>) {
             return;
         };
         match token {
-            Some(token) => gtk_window.set_startup_id(&token),
+            Some(token) => {
+                gtk_window.set_startup_id(&token);
+                // On X11 the token only carries the time a raise is allowed
+                // from. On Wayland handing it over is the raise.
+                if gtk_window.display().backend().is_x11() {
+                    gtk_window.present();
+                }
+            }
             None => gtk_window.present(),
         }
     });
