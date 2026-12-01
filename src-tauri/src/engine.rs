@@ -444,11 +444,9 @@ pub fn session_summary(session: &Arc<Session>, settings: &Settings) -> SessionSu
         connect_tcp: tcp.v4.successes + tcp.v6.successes,
         connect_utp: utp.v4.successes + utp.v6.successes,
         connect_errors: tcp.v4.errors + tcp.v6.errors + utp.v4.errors + utp.v6.errors,
-        dht_nodes: session.get_dht().and_then(|d| {
-            serde_json::to_value(d.stats())
-                .ok()
-                .and_then(|v| v.get("size").and_then(|s| s.as_u64()))
-                .map(|n| n as usize)
+        dht_nodes: session.get_dht().map(|dht| {
+            let stats = dht.stats();
+            stats.routing_table_size + stats.routing_table_size_v6
         }),
         listen_port: session.announce_port(),
         download_limit_kbps: settings.download_limit_kbps,
