@@ -32,6 +32,7 @@
   ];
 
   let sortOpen = $state(false);
+  let sortButton = $state<HTMLButtonElement | null>(null);
   let grid = $state<HTMLElement | null>(null);
 
   const sortLabel = $derived(sorts.find((s) => s.key === store.sortKey)?.label ?? 'Date added');
@@ -72,6 +73,15 @@
     if (event.shiftKey) store.extendTo(id);
     else if (event.ctrlKey || event.metaKey) store.toggleSelect(id);
     else store.selectOnly(id);
+  }
+
+  function onSortKey(event: KeyboardEvent) {
+    if (event.key !== 'Escape' || !sortOpen) return;
+    // Handled here, so the window does not also close the inspector.
+    event.preventDefault();
+    event.stopPropagation();
+    sortOpen = false;
+    sortButton?.focus();
   }
 
   function onGridKey(event: KeyboardEvent) {
@@ -152,8 +162,9 @@
     <h1>{headings[store.filter]}</h1>
     <span class="tally num">{store.visible.length}</span>
     <div class="grow"></div>
-    <div class="sorter">
+    <div class="sorter" role="presentation" onkeydown={onSortKey}>
       <button
+        bind:this={sortButton}
         class="sort"
         aria-haspopup="menu"
         aria-expanded={sortOpen}

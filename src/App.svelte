@@ -396,7 +396,7 @@
       target?.tagName === 'TEXTAREA' ||
       target?.isContentEditable === true;
 
-    if (event.key === 'Escape' && !typing && !modalOpen && !menu) {
+    if (event.key === 'Escape' && !typing && !modalOpen && !menu && !event.defaultPrevented) {
       if (store.inspectorOpen) store.closeInspector();
       else store.clearSelection();
       return;
