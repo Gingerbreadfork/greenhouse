@@ -1335,6 +1335,12 @@ pub async fn commit_staged<R: tauri::Runtime>(
     };
     match ready {
         Ok(staged) => {
+            let mut request = request;
+            // The sheet names its choice for anything with several files, so
+            // none means the list arrived after it was confirmed.
+            if request.selected_files.is_none() && staged.files.len() > 1 {
+                request.selected_files = default_selection(&staged);
+            }
             let added = commit_resolved(&state, &staged, &request).await?;
             record_add(&app, &added, "Added by you".into());
             Ok(added)
@@ -3938,6 +3944,45 @@ mod tests {
             assert!(state.pending_moves.lock().is_empty());
             assert!(MoveJournal::load(kept).is_empty());
             assert!(state.paths.source_file(&last[0].info_hash).exists());
+        });
+    }
+
+    /// The sheet can be confirmed a moment before a link's file list reaches
+    /// it. The files skipped by default are still left out.
+    #[test]
+    fn an_add_confirmed_before_its_files_were_listed_skips_by_default() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("late-list", false).await;
+            let state = app.state::<AppState>();
+            let root = PathBuf::from(state.settings.read().download_dir.clone())
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let payload = root.join("payload");
+            std::fs::create_dir_all(&payload).unwrap();
+            std::fs::write(payload.join("film.mkv"), b"the film").unwrap();
+            std::fs::write(payload.join("setup.exe"), b"not wanted").unwrap();
+            let torrent = librqbit::create_torrent(
+                &payload,
+                librqbit::CreateTorrentOptions { name: None, trackers: vec![], piece_length: None },
+                &librqbit::spawn_utils::BlockingSpawner::new(1),
+            )
+            .await
+            .unwrap()
+            .as_bytes()
+            .unwrap();
+            state.settings.write().skip_types = vec!["exe".into()];
+
+            let mut staged = resolve(&state.session(), &staged_file(torrent.to_vec()), &[]).await.unwrap();
+            staged.skipped = skipped_indices(&staged.files, &state.settings.read());
+            let film = staged.files.iter().find(|f| f.name == "film.mkv").unwrap().index;
+            state.staged.lock().insert("t".into(), staged);
+
+            let request = CommitRequest { start_paused: true, ..commit_request("t") };
+            let added = commit_staged(app.handle().clone(), app.state(), request).await.unwrap();
+
+            let handle = state.session().get(added.id.unwrap().into()).unwrap();
+            assert_eq!(handle.only_files(), Some(vec![film]));
         });
     }
 
