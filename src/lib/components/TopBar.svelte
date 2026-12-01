@@ -61,6 +61,11 @@
       bind:this={input}
       bind:value={store.query}
       onpaste={onPaste}
+      oninput={(e) => {
+        // Search results are only shown in the torrent list.
+        const text = e.currentTarget.value;
+        if (text.trim() && !looksLikeSource(text)) store.view = 'torrents';
+      }}
       onkeydown={(e) => {
         if (e.key === 'Escape') {
           e.preventDefault();
