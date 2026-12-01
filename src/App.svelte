@@ -72,6 +72,8 @@
   async function stage(kind: 'text' | 'file', value: string) {
     staging = true;
     try {
+      // The sheet reads the settings, which arrive with the engine.
+      await ready;
       const info = await api.stageSource(kind, value);
       if (store.settings?.auto_add && !allSkipped(info)) {
         await addWithDefaults(info);
