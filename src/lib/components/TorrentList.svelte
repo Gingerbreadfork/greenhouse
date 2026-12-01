@@ -56,7 +56,7 @@
       store.sortDir = store.sortDir === 'asc' ? 'desc' : 'asc';
     } else {
       store.sortKey = key;
-      store.sortDir = key === 'name' ? 'asc' : 'desc';
+      store.sortDir = key === 'name' || key === 'added' ? 'asc' : 'desc';
     }
     sortOpen = false;
   }
