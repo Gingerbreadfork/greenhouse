@@ -51,7 +51,7 @@ pub fn magnet_with_trackers(source: &str, trackers: &[String]) -> String {
     let source = source.trim();
     let mut magnet = if source.starts_with("magnet:") {
         source.to_string()
-    } else if source.len() == 40 && source.chars().all(|c| c.is_ascii_hexdigit()) {
+    } else if is_info_hash(source) {
         format!("magnet:?xt=urn:btih:{source}")
     } else {
         return source.to_string();
@@ -68,6 +68,17 @@ pub fn magnet_with_trackers(source: &str, trackers: &[String]) -> String {
         }
     }
     magnet
+}
+
+fn is_info_hash(source: &str) -> bool {
+    source.len() == 40 && source.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Whether a source is a magnet link or bare info hash, which the swarm has
+/// to answer, rather than the address of a .torrent file.
+pub fn is_magnet(source: &str) -> bool {
+    let source = source.trim();
+    source.starts_with("magnet:") || is_info_hash(source)
 }
 
 fn normalize_info_hash(hash: &str) -> String {
@@ -241,7 +252,7 @@ pub fn looks_like_source(s: &str) -> bool {
     lower.starts_with("magnet:")
         || lower.starts_with("http://")
         || lower.starts_with("https://")
-        || (s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit()))
+        || is_info_hash(s)
 }
 
 #[cfg(test)]

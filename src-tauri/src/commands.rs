@@ -964,6 +964,8 @@ async fn resolve(
         })
         .collect();
 
+    let bytes = own_file(staged, listed.torrent_bytes);
+
     let mut out = staged.clone();
     out.total_bytes = files.iter().map(|f| f.length).sum();
     out.name = listed
@@ -973,10 +975,24 @@ async fn resolve(
         .or_else(|| staged.name.clone());
     out.info_hash = Some(listed.info_hash.as_string());
     out.files = files;
-    out.bytes = Some(listed.torrent_bytes);
+    out.bytes = Some(bytes);
     out.resolved = true;
     out.private = listed.info.info().private;
     Ok(out)
+}
+
+/// The torrent file a lookup came back with, announcing to the source's own
+/// trackers. The engine writes every tracker a link was looked up with into
+/// it, and the ones added for the lookup are not the torrent's.
+fn own_file(staged: &Staged, found: Bytes) -> Bytes {
+    if staged.bytes.is_some() || !torrentsrc::is_magnet(&staged.source) {
+        return found;
+    }
+    let own = torrentsrc::merge_trackers(&[&staged.trackers]);
+    match torrentsrc::with_trackers(&found, &own) {
+        Some(rewritten) => Bytes::from(rewritten),
+        None => found,
+    }
 }
 
 /// Starts the metadata lookup for a staged source unless one is already
@@ -2301,6 +2317,34 @@ mod tests {
                 assert_eq!(resolved.files.len(), 1);
             }
         });
+    }
+
+    /// Looking a link up with the packs does not make them the torrent's.
+    #[test]
+    fn a_link_keeps_its_own_trackers_after_a_lookup() {
+        let (own, pack) = ("udp://own.example:1/announce", "udp://pack.example:2/announce");
+        let found = torrentsrc::with_trackers(
+            &torrent_bytes(true),
+            &[own.to_string(), pack.to_string()],
+        )
+        .map(Bytes::from)
+        .unwrap();
+        let hash = "cab507494d02ebb1178b38f2e9d7be299c86b862";
+        let link = Staged {
+            kind: "magnet".into(),
+            source: format!("magnet:?xt=urn:btih:{hash}"),
+            bytes: None,
+            trackers: vec![own.to_string()],
+            ..staged_file(Vec::new())
+        };
+
+        assert_eq!(torrentsrc::announced(&own_file(&link, found.clone())), [own]);
+        let bare = Staged { source: hash.into(), trackers: vec![], ..link.clone() };
+        assert!(torrentsrc::announced(&own_file(&bare, found.clone())).is_empty());
+
+        let address = Staged { source: "https://site.example/a.torrent".into(), ..link };
+        assert_eq!(own_file(&address, found.clone()), found);
+        assert_eq!(own_file(&staged_file(found.to_vec()), found.clone()), found);
     }
 
     #[test]
