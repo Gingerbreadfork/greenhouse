@@ -17,7 +17,8 @@
     { key: 'peers', label: 'Peers' }
   ];
 
-  let detail = $state<TorrentDetail | null>(null);
+  // Replaced whole on every poll, so it is never proxied.
+  let detail = $state.raw<TorrentDetail | null>(null);
   let loadError = $state<string | null>(null);
 
   // The row is a new object on every list refresh, so the effect follows this.
