@@ -94,6 +94,11 @@
   </keywords>
 
   <releases>
+    <release version="0.6.1" date="2026-12-02">
+      <description>
+        <p>Tracker packs used to look a magnet link up are no longer kept on the torrent, so private torrents stay with their own trackers. A finished download that was being moved when Greenhouse quit is put back at the next launch, a .torrent opened from the file manager no longer fails to open, and the selection survives a tracker change. Torrents the queue is holding now say Queued, Shift+Delete removes a torrent together with its files, and the add sheet can tick every file at once. Feeds no longer read version numbers as episodes, and an item whose download failed can be picked again.</p>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-11-26">
       <description>
         <p>The inspector now draws a piece map of each torrent, showing what has arrived, what is still to come and what belongs to skipped files. A tracker pack can be checked to see which of its trackers still answer, a torrent's .torrent file can be saved from its menu, and downloads pause before the disk they are writing to fills up. An open torrent's details are no longer fetched every second, and a torrent removed while the queue held it no longer starts by itself when added again.</p>
