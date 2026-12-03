@@ -29,9 +29,9 @@
   <header class="hero">
     <svg class="mark" viewBox="0 0 24 24" aria-hidden="true">
       <path d="M4 20V9.6L12 4l8 5.6V20z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-      <path d="M12 20v-5.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+      <path d="M12 20v-5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
       <path
-        d="M12 14.6c0-2.1-1.7-3.8-3.8-3.8 0 2.1 1.7 3.8 3.8 3.8zM12 14.6c0-2.3 1.9-4.2 4.2-4.2 0 2.3-1.9 4.2-4.2 4.2z"
+        d="M12 15.3A4 4 0 0 1 7.7 11A4 4 0 0 1 12 15.3zM12 15.3A4.7 4.7 0 0 1 17.2 10.5A4.7 4.7 0 0 1 12 15.3z"
         fill="currentColor"
       />
     </svg>
