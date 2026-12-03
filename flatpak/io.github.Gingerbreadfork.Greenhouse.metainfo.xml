@@ -94,6 +94,11 @@
   </keywords>
 
   <releases>
+    <release version="0.6.2" date="2026-12-03">
+      <description>
+        <p>The app icon has been redrawn, with a rounder house and a fuller sprout.</p>
+      </description>
+    </release>
     <release version="0.6.1" date="2026-12-02">
       <description>
         <p>Tracker packs used to look a magnet link up are no longer kept on the torrent, so private torrents stay with their own trackers. A finished download that was being moved when Greenhouse quit is put back at the next launch, a .torrent opened from the file manager no longer fails to open, and the selection survives a tracker change. Torrents the queue is holding now say Queued, Shift+Delete removes a torrent together with its files, and the add sheet can tick every file at once. Feeds no longer read version numbers as episodes, and an item whose download failed can be picked again.</p>
