@@ -5,20 +5,27 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{Manager, Runtime};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::activation;
 use crate::commands::{self, AppState};
+use crate::speed;
 
 const TRAY_ID: &str = "main";
 
 /// The part of the tray menu that changes, kept so each tick can update it.
 struct TrayMenu<R: Runtime> {
-    speeds: Mutex<Option<MenuItem<R>>>,
-    shown: Mutex<String>,
+    items: Mutex<Option<TrayItems<R>>>,
+    /// The speeds and the position of the limits switch the menu shows.
+    shown: Mutex<Option<(String, bool)>>,
+}
+
+struct TrayItems<R: Runtime> {
+    speeds: MenuItem<R>,
+    slow_limits: CheckMenuItem<R>,
 }
 
 /// Whether this launch asked to start without showing the window.
@@ -89,8 +96,8 @@ pub fn sync_tray<R: Runtime>(app: &tauri::AppHandle<R>, wanted: bool) {
         if present {
             let _ = app.remove_tray_by_id(TRAY_ID);
             if let Some(menu) = app.try_state::<TrayMenu<R>>() {
-                *menu.speeds.lock() = None;
-                menu.shown.lock().clear();
+                *menu.items.lock() = None;
+                *menu.shown.lock() = None;
             }
         }
         return;
@@ -104,6 +111,11 @@ pub fn sync_tray<R: Runtime>(app: &tauri::AppHandle<R>, wanted: bool) {
 fn build_tray<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Show Greenhouse", true, None::<&str>)?;
     let speeds = MenuItem::with_id(app, "speeds", "Idle", false, None::<&str>)?;
+    let slow = app
+        .try_state::<AppState>()
+        .is_some_and(|state| state.speed.lock().status().slow);
+    let slow_limits =
+        CheckMenuItem::with_id(app, "slow_limits", "Slow limits", true, slow, None::<&str>)?;
     let pause_item = MenuItem::with_id(app, "pause_all", "Pause all", true, None::<&str>)?;
     let resume_item = MenuItem::with_id(app, "resume_all", "Resume all", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -113,6 +125,7 @@ fn build_tray<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
             &show_item,
             &PredefinedMenuItem::separator(app)?,
             &speeds,
+            &slow_limits,
             &pause_item,
             &resume_item,
             &PredefinedMenuItem::separator(app)?,
@@ -124,6 +137,7 @@ fn build_tray<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show(app, None),
+            "slow_limits" => flip_limits(app),
             "pause_all" => run_on_all(app, true),
             "resume_all" => run_on_all(app, false),
             "quit" => app.exit(0),
@@ -138,19 +152,31 @@ fn build_tray<R: Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<()> {
     }
     tray.build(app)?;
 
+    let items = TrayItems { speeds, slow_limits };
     match app.try_state::<TrayMenu<R>>() {
         Some(menu) => {
-            *menu.speeds.lock() = Some(speeds);
-            menu.shown.lock().clear();
+            *menu.items.lock() = Some(items);
+            *menu.shown.lock() = None;
         }
         None => {
             app.manage(TrayMenu::<R> {
-                speeds: Mutex::new(Some(speeds)),
-                shown: Mutex::new(String::new()),
+                items: Mutex::new(Some(items)),
+                shown: Mutex::new(None),
             });
         }
     }
     Ok(())
+}
+
+/// Switches the slow limits over from the tray.
+fn flip_limits<R: Runtime>(app: &tauri::AppHandle<R>) {
+    let state = app.state::<AppState>();
+    let slow = !state.speed.lock().status().slow;
+    speed::set_by_hand(&state, slow);
+    // The menu ticked the item itself, so the next tick puts it right.
+    if let Some(menu) = app.try_state::<TrayMenu<R>>() {
+        *menu.shown.lock() = None;
+    }
 }
 
 fn run_on_all<R: Runtime>(app: &tauri::AppHandle<R>, pause: bool) {
@@ -165,30 +191,40 @@ fn run_on_all<R: Runtime>(app: &tauri::AppHandle<R>, pause: bool) {
     });
 }
 
-/// Puts the current speeds in the tray menu and tooltip, while there is a tray.
-pub fn show_speeds<R: Runtime>(app: &tauri::AppHandle<R>, down: u64, up: u64) {
+/// Puts the current speeds and whether the slow limits are on in the tray
+/// menu and tooltip, while there is a tray.
+pub fn show_status<R: Runtime>(app: &tauri::AppHandle<R>, down: u64, up: u64, slow: bool) {
     let Some(menu) = app.try_state::<TrayMenu<R>>() else {
         return;
     };
     let text = speeds_text(down, up);
     {
+        let now = Some((text.clone(), slow));
         let mut shown = menu.shown.lock();
-        if *shown == text {
+        if *shown == now {
             return;
         }
-        *shown = text.clone();
+        *shown = now;
     }
-    if let Some(item) = menu.speeds.lock().as_ref() {
-        let _ = item.set_text(&text);
+    if let Some(items) = menu.items.lock().as_ref() {
+        let _ = items.speeds.set_text(&text);
+        let _ = items.slow_limits.set_checked(slow);
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let tip = if down == 0 && up == 0 {
-            "Greenhouse".to_string()
-        } else {
-            format!("Greenhouse · {text}")
-        };
-        let _ = tray.set_tooltip(Some(tip));
+        let _ = tray.set_tooltip(Some(tooltip(down, up, slow)));
     }
+}
+
+fn tooltip(down: u64, up: u64, slow: bool) -> String {
+    let mut tip = String::from("Greenhouse");
+    if down > 0 || up > 0 {
+        tip.push_str(" · ");
+        tip.push_str(&speeds_text(down, up));
+    }
+    if slow {
+        tip.push_str(" · slow limits");
+    }
+    tip
 }
 
 fn speeds_text(down: u64, up: u64) -> String {
@@ -302,6 +338,14 @@ mod speed_tests {
         assert_eq!(rate(8_808_038), "8.4 MB/s");
         assert_eq!(rate(150 * 1024 * 1024), "150 MB/s");
         assert_eq!(speeds_text(1024, 0), "↓ 1.0 kB/s   ↑ 0 B/s");
+    }
+
+    #[test]
+    fn the_tooltip_says_when_the_slow_limits_are_on() {
+        assert_eq!(tooltip(0, 0, false), "Greenhouse");
+        assert_eq!(tooltip(0, 0, true), "Greenhouse · slow limits");
+        assert_eq!(tooltip(1024, 0, false), "Greenhouse · ↓ 1.0 kB/s   ↑ 0 B/s");
+        assert_eq!(tooltip(1024, 0, true), "Greenhouse · ↓ 1.0 kB/s   ↑ 0 B/s · slow limits");
     }
 }
 

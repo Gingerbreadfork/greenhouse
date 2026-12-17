@@ -10,6 +10,7 @@ import type {
   CommitResult,
   EngineInfo,
   FeedStatus,
+  LimitsStatus,
   MoveStarted,
   NetInterface,
   PlayResult,
@@ -38,6 +39,9 @@ export const api = {
   refreshBlocklist: () => invoke<BlocklistStatus>('refresh_blocklist'),
   quit: () => invoke<void>('quit'),
   saveSettings: (next: Settings) => invoke<Settings>('save_settings', { next }),
+  speedLimits: () => invoke<LimitsStatus>('speed_limits'),
+  /** Switches the slow limits on or off by hand. */
+  setSlowLimits: (slow: boolean) => invoke<LimitsStatus>('set_slow_limits', { slow }),
   setLabel: (infoHashes: string[], label: string | null) =>
     invoke<number>('set_label', { infoHashes, label }),
   listTorrents: () => invoke<TorrentRow[]>('list_torrents'),

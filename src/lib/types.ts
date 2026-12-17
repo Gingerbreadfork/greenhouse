@@ -75,6 +75,35 @@ export interface TrackerStatus {
   counted_at: number | null;
 }
 
+/** The weekly window in which the slow limits are in force, in local time. */
+export interface SpeedSchedule {
+  enabled: boolean;
+  /** The days a window starts on, from 0 for Sunday to 6 for Saturday. */
+  days: number[];
+  /** Minutes after midnight. */
+  from: number;
+  /** Minutes after midnight. At or before `from`, it is the next day's. */
+  to: number;
+}
+
+/** Which pair of speed limits is in force. */
+export interface LimitsStatus {
+  /** Whether the slow limits are in force. */
+  slow: boolean;
+  /** The limits in force, in kilobytes per second. 0 means unlimited. */
+  download_kbps: number;
+  upload_kbps: number;
+  /** When the schedule next flips the switch, if it ever will. */
+  next: {
+    /** From 0 for Sunday to 6 for Saturday. */
+    weekday: number;
+    /** Minutes after midnight, local time. */
+    minute: number;
+    /** Less than a day away, so the time alone says when. */
+    within_a_day: boolean;
+  } | null;
+}
+
 export interface SessionSummary {
   download_speed: number;
   upload_speed: number;
@@ -84,6 +113,7 @@ export interface SessionSummary {
   uptime_seconds: number;
   dht_nodes: number | null;
   listen_port: number | null;
+  /** The limits the engine is holding to now. 0 means unlimited. */
   download_limit_kbps: number;
   upload_limit_kbps: number;
   fetched_bytes: number;
@@ -223,6 +253,10 @@ export interface Settings {
   confirm_remove: boolean;
   download_limit_kbps: number;
   upload_limit_kbps: number;
+  /** The limits in force while the slow limits are on. 0 means unlimited. */
+  slow_download_limit_kbps: number;
+  slow_upload_limit_kbps: number;
+  speed_schedule: SpeedSchedule;
   listen_port: number;
   enable_upnp: boolean;
   transport: 'tcp' | 'utp' | 'both';
@@ -270,6 +304,7 @@ export interface Bootstrap {
   proxy: ProxyInUse;
   /** Whether this system can turn off everything that goes around a proxy. */
   proxy_only_supported: boolean;
+  limits: LimitsStatus;
   warnings: string[];
   /** Why the saved settings were not used, when they could not be read. */
   settings_problem: string | null;

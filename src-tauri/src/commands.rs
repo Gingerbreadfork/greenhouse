@@ -24,6 +24,7 @@ use crate::seeding::SeedLedger;
 use crate::stream::StreamServer;
 use crate::supervisor::{Holds, MoveJournal};
 use crate::settings::{self, Paths, Settings};
+use crate::speed;
 use crate::torrentsrc;
 use crate::trackercheck::{self, TrackerHealth};
 use crate::trackeredit::{self, EditJournal, TrackerEdit};
@@ -33,6 +34,8 @@ pub struct AppState {
     /// Held while the engine is being restarted.
     pub restarting: tokio::sync::Mutex<()>,
     pub settings: RwLock<Settings>,
+    /// Which pair of speed limits is in force. Locked after `settings`.
+    pub speed: Mutex<speed::Switch>,
     pub paths: Paths,
     pub staged: Mutex<HashMap<String, Staged>>,
     /// Metadata lookups in flight, by staged token. Locked after `staged`.
@@ -198,6 +201,8 @@ pub struct Bootstrap {
     pub proxy: proxy::InUse,
     /// Whether this system can turn off everything that goes around a proxy.
     pub proxy_only_supported: bool,
+    /// Which pair of speed limits is in force.
+    pub limits: speed::Status,
     pub warnings: Vec<String>,
     /// Why the saved settings were not used, when they could not be read.
     pub settings_problem: Option<String>,
@@ -222,6 +227,7 @@ pub fn bootstrap(state: tauri::State<'_, AppState>) -> Bootstrap {
         bound_interface: state.engine.get().bound_interface.clone(),
         proxy: proxy::InUse::of(state.engine.get().proxy.as_ref()),
         proxy_only_supported: proxy::ONLY_SUPPORTED,
+        limits: state.speed.lock().status(),
         warnings: state.startup_warnings.clone(),
         settings_problem: state.settings_problem.clone(),
         self_updates: crate::flatpak::app_id().is_none(),
@@ -260,6 +266,7 @@ pub fn quit(app: tauri::AppHandle) {
 /// Checks settings before they are saved and puts their labels in order.
 fn tidy_settings(next: &mut Settings) -> CmdResult<()> {
     next.proxy.tidy()?;
+    next.speed_schedule.tidy();
     feeds::validate(&next.feeds)?;
     labels::tidy(&mut next.labels)?;
     for feed in &mut next.feeds {
@@ -294,22 +301,33 @@ pub async fn save_settings(
 /// entry, which need the app. A label that is gone is taken off its torrents.
 pub fn store_settings(state: &AppState, mut next: Settings) -> CmdResult<Settings> {
     tidy_settings(&mut next)?;
-    state
-        .session()
-        .ratelimits
-        .set_download_bps(engine::kbps_to_bps(next.download_limit_kbps));
-    state
-        .session()
-        .ratelimits
-        .set_upload_bps(engine::kbps_to_bps(next.upload_limit_kbps));
     settings::save(&state.paths.settings_file(), &next).map_err(err)?;
-    // Both are held so a check in flight cannot record the old address.
-    let mut kept = state.feeds.lock();
-    let mut current = state.settings.write();
-    kept.start_over(&current.feeds, &next.feeds, &state.paths.feeds_file());
-    state.labels.lock().keep_only(&next.labels);
-    *current = next.clone();
+    {
+        // Both are held so a check in flight cannot record the old address.
+        let mut kept = state.feeds.lock();
+        let mut current = state.settings.write();
+        kept.start_over(&current.feeds, &next.feeds, &state.paths.feeds_file());
+        state.labels.lock().keep_only(&next.labels);
+        // A schedule that was changed decides at once.
+        if next.speed_schedule != current.speed_schedule {
+            state.speed.lock().release();
+        }
+        *current = next.clone();
+    }
+    speed::apply(state);
     Ok(next)
+}
+
+/// Which pair of speed limits is in force, and when that next changes.
+#[tauri::command]
+pub fn speed_limits(state: tauri::State<'_, AppState>) -> speed::Status {
+    state.speed.lock().status()
+}
+
+/// Switches the slow limits on or off by hand.
+#[tauri::command]
+pub fn set_slow_limits(state: tauri::State<'_, AppState>, slow: bool) -> speed::Status {
+    speed::set_by_hand(&state, slow)
 }
 
 /// Gives torrents a label, or with no label takes theirs away. Their files
@@ -359,7 +377,7 @@ pub fn rows_with_totals(state: &AppState) -> Vec<TorrentRow> {
 
 #[tauri::command]
 pub fn session_stats(state: tauri::State<'_, AppState>) -> SessionSummary {
-    engine::session_summary(&state.session(), &state.settings.read())
+    engine::session_summary(&state.session())
 }
 
 #[tauri::command(async)]
@@ -581,9 +599,11 @@ pub async fn restart_engine<R: tauri::Runtime>(
     state: tauri::State<'_, AppState>,
 ) -> CmdResult<EngineInfo> {
     let paths = state.paths.clone();
+    let slow = state.speed.lock().status().slow;
     restart_engine_with(&app, &state, |settings| {
         let paths = paths.clone();
-        async move { engine::build_session(&paths, &settings).await }
+        let limits = speed::in_force(&settings, slow);
+        async move { engine::build_session(&paths, &settings, limits).await }
     })
     .await
 }
@@ -627,6 +647,7 @@ where
     let mut engine = engine;
     warnings.append(&mut engine.warnings);
     state.engine.set(engine::Running::new(engine, applied));
+    speed::apply(state);
 
     let waiting: Vec<String> = {
         let staged = state.staged.lock();
@@ -3057,10 +3078,12 @@ mod tests {
             },
             settings.clone(),
         );
+        let speed = speed::Switch::load(paths.speed_file(), &settings, speed::LocalTime::now());
         app.manage(AppState {
             engine: Arc::new(engine::EngineSlot::new(running)),
             restarting: tokio::sync::Mutex::new(()),
             settings: RwLock::new(settings),
+            speed: Mutex::new(speed),
             paths,
             staged: Mutex::new(HashMap::new()),
             resolving: Mutex::new(HashMap::new()),
@@ -3702,7 +3725,8 @@ mod tests {
             let paths = state.paths.clone();
             let build = |settings: Settings| {
                 let paths = paths.clone();
-                async move { engine::build_session(&paths, &settings).await }
+                let limits = speed::in_force(&settings, false);
+                async move { engine::build_session(&paths, &settings, limits).await }
             };
 
             restart_engine_with(app.handle(), &state, build).await.unwrap();
@@ -6469,6 +6493,160 @@ mod tests {
             behind_proxy(&state, on);
             let told = serde_json::to_value(bootstrap(app.state())).unwrap();
             assert_eq!(told["proxy"], serde_json::json!({ "active": true, "only": true }));
+        });
+    }
+
+    /// The limits the engine is holding to, down then up, in kB/s.
+    fn limits_now(state: &AppState) -> (u32, u32) {
+        let summary = engine::session_summary(&state.session());
+        (summary.download_limit_kbps, summary.upload_limit_kbps)
+    }
+
+    fn every_day_all_day(from: u16) -> speed::Schedule {
+        speed::Schedule { enabled: true, days: vec![0, 1, 2, 3, 4, 5, 6], from, to: from }
+    }
+
+    /// Saving settings, the switch and an engine restart all leave the
+    /// engine on the pair in force.
+    #[test]
+    fn the_engine_holds_to_the_pair_in_force_whatever_changed() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("speed", false).await;
+            let state = app.state::<AppState>();
+            std::fs::create_dir_all(&state.paths.config_dir).unwrap();
+            assert_eq!(limits_now(&state), (0, 0));
+
+            let mut next = state.settings.read().clone();
+            next.upload_limit_kbps = 4096;
+            next.slow_download_limit_kbps = 512;
+            next.slow_upload_limit_kbps = 0;
+            store_settings(&state, next.clone()).unwrap();
+            assert_eq!(limits_now(&state), (0, 4096));
+
+            let told = set_slow_limits(app.state(), true);
+            assert_eq!((told.slow, told.download_kbps, told.upload_kbps), (true, 512, 0));
+            assert_eq!(limits_now(&state), (512, 0));
+            assert_eq!(speed_limits(app.state()), told);
+
+            // The pair in force applies as it is edited. The other one waits.
+            next.slow_download_limit_kbps = 300;
+            next.upload_limit_kbps = 2048;
+            store_settings(&state, next).unwrap();
+            assert_eq!(limits_now(&state), (300, 0));
+
+            let root = root_of(&state);
+            let build = |settings: Settings| persistent_engine(root.clone(), settings);
+            let before = state.session();
+            restart_engine_with(app.handle(), &state, build).await.unwrap();
+            assert!(!Arc::ptr_eq(&before, &state.session()));
+            assert_eq!(limits_now(&state), (300, 0));
+
+            // It is where it was left the next time Greenhouse starts.
+            let noon = speed::at("2026-03-09 12:00");
+            let left = speed::Switch::load(state.paths.speed_file(), &state.settings.read(), noon);
+            assert!(left.status().slow);
+
+            let told = set_slow_limits(app.state(), false);
+            assert_eq!((told.slow, told.download_kbps, told.upload_kbps), (false, 0, 2048));
+            assert_eq!(limits_now(&state), (0, 2048));
+            restart_engine_with(app.handle(), &state, build).await.unwrap();
+            assert_eq!(limits_now(&state), (0, 2048));
+            let left = speed::Switch::load(state.paths.speed_file(), &state.settings.read(), noon);
+            assert!(!left.status().slow);
+        });
+    }
+
+    #[test]
+    fn the_schedule_changes_the_limits_as_the_clock_goes_round() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("speed-clock", false).await;
+            let state = app.state::<AppState>();
+            state.settings.write().speed_schedule = speed::Schedule {
+                enabled: true,
+                days: vec![1, 2, 3, 4, 5],
+                from: 9 * 60,
+                to: 17 * 60,
+            };
+            let look = |now: &str| {
+                let status = speed::apply_at(&state, speed::at(now));
+                (status.slow, limits_now(&state))
+            };
+            let (usual, slow) = ((false, (0, 0)), (true, (1024, 256)));
+
+            // 9 March 2026 is a Monday.
+            assert_eq!(look("2026-03-09 08:59"), usual);
+            assert_eq!(look("2026-03-09 09:00"), slow);
+            assert_eq!(look("2026-03-09 09:01"), slow);
+
+            // Switched off by hand, it stays off until the window ends, and
+            // the next window switches it on again.
+            let told = speed::set_by_hand_at(&state, false, speed::at("2026-03-09 10:00"));
+            let tomorrow = speed::Change { weekday: 2, minute: 9 * 60, within_a_day: true };
+            assert_eq!((told.slow, told.next), (false, Some(tomorrow)));
+            assert_eq!(limits_now(&state), (0, 0));
+            assert_eq!(look("2026-03-09 16:59"), usual);
+            assert_eq!(look("2026-03-09 17:00"), usual);
+            assert_eq!(look("2026-03-10 08:59"), usual);
+            assert_eq!(look("2026-03-10 09:00"), slow);
+            assert_eq!(look("2026-03-10 17:00"), usual);
+            assert_eq!(look("2026-03-14 12:00"), usual);
+
+            let kept = std::fs::read(state.paths.speed_file()).unwrap();
+            let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+            assert_eq!(kept, serde_json::json!({ "slow": false, "held_since": null }));
+        });
+    }
+
+    #[test]
+    fn a_schedule_that_is_changed_decides_at_once() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("speed-schedule", false).await;
+            let state = app.state::<AppState>();
+            std::fs::create_dir_all(&state.paths.config_dir).unwrap();
+
+            let mut next = state.settings.read().clone();
+            next.speed_schedule = speed::Schedule { days: vec![6, 1, 9, 1], ..every_day_all_day(0) };
+            let saved = store_settings(&state, next.clone()).unwrap();
+            assert_eq!(saved.speed_schedule.days, [1, 6]);
+            next.speed_schedule = every_day_all_day(0);
+            store_settings(&state, next.clone()).unwrap();
+            assert_eq!(limits_now(&state), (1024, 256));
+
+            // A choice by hand outlasts a change to some other setting.
+            assert!(!set_slow_limits(app.state(), false).slow);
+            next.compact = true;
+            store_settings(&state, next.clone()).unwrap();
+            assert_eq!(limits_now(&state), (0, 0));
+
+            next.speed_schedule = every_day_all_day(60);
+            store_settings(&state, next.clone()).unwrap();
+            assert_eq!(limits_now(&state), (1024, 256));
+
+            // With the schedule off the switch stays where it is.
+            next.speed_schedule.enabled = false;
+            store_settings(&state, next).unwrap();
+            assert_eq!(limits_now(&state), (1024, 256));
+            assert_eq!(speed_limits(app.state()).next, None);
+        });
+    }
+
+    /// What the window is told at launch is read by `LimitsStatus` in
+    /// `src/lib/types.ts`.
+    #[test]
+    fn the_limits_in_force_are_told_at_launch() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("speed-shape", false).await;
+            set_slow_limits(app.state(), true);
+            let told = serde_json::to_value(bootstrap(app.state())).unwrap();
+            assert_eq!(
+                told["limits"],
+                serde_json::json!({
+                    "slow": true,
+                    "download_kbps": 1024,
+                    "upload_kbps": 256,
+                    "next": null
+                })
+            );
         });
     }
 }

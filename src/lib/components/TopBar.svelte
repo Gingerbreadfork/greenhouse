@@ -2,11 +2,30 @@
   import Icon from './Icon.svelte';
   import WindowFrame from './WindowFrame.svelte';
   import { store, looksLikeSource } from '../store.svelte';
+  import { SLOW_LIMITS_KEYS, nextChange, pairText } from '../limits';
 
   let { onadd, onpick }: { onadd: (text: string) => void; onpick: () => void } = $props();
 
   let input = $state<HTMLInputElement | null>(null);
   const isSource = $derived(looksLikeSource(store.query));
+
+  const slow = $derived(store.limits.slow);
+  const change = $derived(nextChange(store.limits));
+  const keys = SLOW_LIMITS_KEYS.join(' ');
+  /** The slow pair, which is the one in force while the switch is on. */
+  const slowPair = $derived(
+    slow
+      ? pairText(store.limits.download_kbps, store.limits.upload_kbps)
+      : pairText(
+          store.settings?.slow_download_limit_kbps ?? 0,
+          store.settings?.slow_upload_limit_kbps ?? 0
+        )
+  );
+  const limitsHint = $derived.by(() => {
+    if (slow) return `Slow limits are on${change ? ` ${change}` : ''}: ${slowPair}. ${keys} switches back.`;
+    const later = change ? ` They come on by themselves ${change}.` : '';
+    return `Switch to the slow limits: ${slowPair}.${later} ${keys}`;
+  });
 
   export function focusInput() {
     input?.focus();
@@ -88,6 +107,19 @@
   </form>
 
   <div class="right">
+    <button
+      class={['limits', { on: slow }]}
+      aria-pressed={slow}
+      aria-label={slow ? `Slow limits, on${change ? ` ${change}` : ''}` : 'Slow limits'}
+      title={limitsHint}
+      onclick={() => store.setSlowLimits(!slow)}
+    >
+      <Icon name={slow ? 'gaugeLow' : 'gauge'} size={15} />
+      {#if slow}
+        <span class="what">Slow</span>
+        {#if change}<span class="when">{change}</span>{/if}
+      {/if}
+    </button>
     <button class="add" onclick={onpick}>
       <Icon name="plus" size={15} stroke={2} />
       <span>Add torrent</span>
@@ -196,6 +228,35 @@
     gap: 10px;
     padding-left: 4px;
   }
+
+  .limits {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: 99px;
+    background: transparent;
+    color: var(--ink-dim);
+    font-size: 12px;
+    white-space: nowrap;
+    transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+  }
+
+  .limits:hover { background: var(--surface); color: var(--ink); }
+
+  .limits.on {
+    padding: 0 11px 0 8px;
+    border-color: var(--line);
+    background: var(--surface-hi);
+    color: var(--ink);
+  }
+
+  .limits .what { font-weight: 550; }
+  .limits .when { color: var(--ink-dim); }
 
   .add {
     display: flex;

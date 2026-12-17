@@ -10,11 +10,13 @@ import {
   torrents,
   trackersOf
 } from '../fixtures';
+import { byHand, decide, scheduleAround, statusOf, type Position } from '../limits';
 import { detailOf, pickFiles, piecesOf } from '../pieces';
 import type {
   ProxyInUse,
   ProxySettings,
   ProxyTest,
+  SpeedSchedule,
   TorrentRow,
   TrackerEdit
 } from '../../src/lib/types';
@@ -149,6 +151,42 @@ if (proxyQuery !== null) {
   useProxy(state.settings.proxy);
 }
 
+/** Where the speed limits switch of the preview stands. */
+let position: Position = { slow: false, held: null };
+
+/** Looks at the clock as the engine does, and says which limits are in force. */
+function limitsNow() {
+  const now = Date.now();
+  position = decide(state.settings.speed_schedule, position, now);
+  return statusOf(state.settings, position, now);
+}
+
+const limitsQuery =
+  typeof location !== 'undefined' ? new URLSearchParams(location.search).get('limits') : null;
+if (limitsQuery === 'slow') position = { slow: true, held: null };
+if (limitsQuery === 'clock') {
+  state.settings = { ...state.settings, speed_schedule: scheduleAround(Date.now()) };
+}
+
+/** A share of what was moving, when the limit in force is below it. */
+function held(speeds: number[], limitKbps: number): number {
+  const total = speeds.reduce((sum, speed) => sum + speed, 0);
+  return limitKbps > 0 && total > limitKbps * 1024 ? (limitKbps * 1024) / total : 1;
+}
+
+/** The torrents with their speeds kept under the limits in force. */
+function shown(): TorrentRow[] {
+  const limits = limitsNow();
+  const down = held(live.map((t) => t.download_speed), limits.download_kbps);
+  const up = held(live.map((t) => t.upload_speed), limits.upload_kbps);
+  if (down === 1 && up === 1) return live;
+  return live.map((t) => ({
+    ...t,
+    download_speed: Math.round(t.download_speed * down),
+    upload_speed: Math.round(t.upload_speed * up)
+  }));
+}
+
 const isTrackerAddress = (text: string) =>
   /^(https?|udp|wss?):\/\/[^/\s,;]+(\/[^\s,;]*)?$/i.test(text);
 
@@ -216,6 +254,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         bound_interface: proxyInUse.only ? 'lo' : null,
         proxy: proxyInUse,
         proxy_only_supported: true,
+        limits: limitsNow(),
         warnings: [],
         settings_problem: null,
         self_updates: true
@@ -272,6 +311,9 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
       ] as T;
     case 'save_settings': {
       checkProxy(args?.next.proxy);
+      const same = (a: SpeedSchedule, b: SpeedSchedule) => JSON.stringify(a) === JSON.stringify(b);
+      // A schedule that was changed decides at once.
+      if (!same(state.settings.speed_schedule, args?.next.speed_schedule)) position.held = null;
       state.settings = args?.next;
       // A label that is gone is taken off its torrents, as the engine does.
       const kept = new Set(state.settings.labels.map((label) => label.id));
@@ -284,8 +326,13 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
       live = live.map((t) => (hashes.includes(t.info_hash) ? { ...t, label } : t));
       return hashes.length as T;
     }
+    case 'speed_limits':
+      return limitsNow() as T;
+    case 'set_slow_limits':
+      position = byHand(state.settings.speed_schedule, Boolean(args?.slow), Date.now());
+      return limitsNow() as T;
     case 'list_torrents':
-      return live as T;
+      return shown() as T;
     case 'session_stats':
       return state.session as T;
     case 'torrent_detail': {
@@ -543,13 +590,22 @@ export function startTicker() {
       return { ...t, progress_bytes, progress: progress_bytes / t.total_bytes };
     });
     const wobble = 1 + Math.sin(phase / 3) * 0.28;
+    const limits = limitsNow();
+    const under = (speed: number, limitKbps: number) =>
+      limitKbps > 0 ? Math.min(speed, limitKbps * 1024) : speed;
     state.session = {
       ...state.session,
-      download_speed: idle ? 0 : Math.round(session.download_speed * wobble),
-      upload_speed: idle ? 0 : Math.round(session.upload_speed * (2 - wobble))
+      download_speed: idle
+        ? 0
+        : under(Math.round(session.download_speed * wobble), limits.download_kbps),
+      upload_speed: idle
+        ? 0
+        : under(Math.round(session.upload_speed * (2 - wobble)), limits.upload_kbps),
+      download_limit_kbps: limits.download_kbps,
+      upload_limit_kbps: limits.upload_kbps
     };
     listeners.get('greenhouse://tick')?.({
-      payload: { torrents: live, pending: [], session: state.session }
+      payload: { torrents: shown(), pending: [], session: state.session, limits }
     });
   }, 900);
 }

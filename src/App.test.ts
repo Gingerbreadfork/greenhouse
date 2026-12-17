@@ -58,3 +58,33 @@ describe('the torrent menu', () => {
     store.clearSelection();
   });
 });
+
+describe('the keyboard', () => {
+  it('switches the slow limits with Ctrl L, and says what they are', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    render(App);
+    await vi.waitFor(() => expect(store.torrents.length).toBeGreaterThan(0));
+    const button = () => screen.getByRole('button', { name: /^Slow limits/ });
+
+    await fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+    await vi.waitFor(() => expect(button().getAttribute('aria-pressed')).toBe('true'));
+    await vi.waitFor(() => expect(screen.getByText('Slow limits on')).toBeTruthy());
+    expect(screen.getByText('1.0 MB/s down, 256 KB/s up')).toBeTruthy();
+
+    // Typing an L into the search bar is not the shortcut.
+    const search = screen.getByPlaceholderText('Search downloads, or paste a magnet link');
+    await fireEvent.keyDown(search, { key: 'l', ctrlKey: true });
+    await new Promise((done) => setTimeout(done, 20));
+    expect(store.limits.slow).toBe(true);
+
+    await fireEvent.keyDown(window, { key: 'l', ctrlKey: true });
+    await vi.waitFor(() => expect(button().getAttribute('aria-pressed')).toBe('false'));
+    expect(screen.getByText('Slow limits off')).toBeTruthy();
+
+    // The sheet of shortcuts lists it.
+    await fireEvent.keyDown(window, { key: '?' });
+    const sheet = screen.getByRole('dialog', { name: 'Keyboard shortcuts' });
+    expect(within(sheet).getByText('Switch the slow speed limits on or off')).toBeTruthy();
+    await fireEvent.keyDown(window, { key: 'Escape' });
+  });
+});

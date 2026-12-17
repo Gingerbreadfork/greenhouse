@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import Settings from './Settings.svelte';
 import { store } from '../store.svelte';
 import { api } from '../api';
+import { clock } from '../limits';
 
 beforeAll(() => store.init());
 
@@ -210,6 +211,91 @@ describe('Settings', () => {
       const proxied = screen.getByText('Use a SOCKS5 proxy').closest('.field')!;
       expect(proxied.textContent).toMatch(/Connections to the proxy are not tied to wg0/);
       await store.patchSettings({ bind_interface: '', proxy: off });
+    });
+  });
+
+  describe('speed limits', () => {
+    const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
+    const day = (name: string) => screen.getByRole('button', { name });
+
+    it('takes a second pair of limits, either of which may be left empty', async () => {
+      render(Settings);
+      const down = field('Slow download limit in kilobytes per second');
+      const up = field('Slow upload limit in kilobytes per second');
+      expect([down.value, up.value]).toEqual(['1024', '256']);
+
+      await fireEvent.change(down, { target: { value: '' } });
+      await vi.waitFor(() => expect(store.settings?.slow_download_limit_kbps).toBe(0));
+      await fireEvent.change(up, { target: { value: '128' } });
+      await vi.waitFor(() => expect(store.settings?.slow_upload_limit_kbps).toBe(128));
+      expect(store.settings?.upload_limit_kbps).toBe(4096);
+
+      await store.patchSettings({ slow_download_limit_kbps: 1024, slow_upload_limit_kbps: 256 });
+    });
+
+    it('switches the slow limits and says they are in force', async () => {
+      render(Settings);
+      const row = screen.getByText('Slow limits').closest('.field')!;
+      expect(row.textContent).toMatch(/A second pair of limits/);
+      expect(row.textContent).toMatch(/the top bar, the tray menu and with Ctrl L/);
+
+      await fireEvent.click(screen.getByRole('switch', { name: 'Slow limits' }));
+      await vi.waitFor(() => expect(store.limits.slow).toBe(true));
+      await vi.waitFor(() => expect(row.textContent).toMatch(/In force now\./));
+
+      await fireEvent.click(screen.getByRole('switch', { name: 'Slow limits' }));
+      await vi.waitFor(() => expect(store.limits.slow).toBe(false));
+    });
+
+    it('takes the days and the times of a schedule', async () => {
+      render(Settings);
+      const clockSwitch = () =>
+        screen.getByRole('switch', { name: 'Switch to the slow limits by the clock' });
+      expect(screen.queryByLabelText('Slow limits start at')).toBeNull();
+
+      await fireEvent.click(clockSwitch());
+      await vi.waitFor(() => expect(store.settings?.speed_schedule.enabled).toBe(true));
+      const row = screen.getByText('Switch to the slow limits by the clock').closest('.field')!;
+      const [nine, five] = [clock(9 * 60), clock(17 * 60)];
+      await vi.waitFor(() =>
+        expect(row.textContent).toContain(`Monday to Friday, from ${nine} until ${five}.`)
+      );
+      expect(field('Slow limits start at').value).toBe('09:00');
+      expect(field('Slow limits end at').value).toBe('17:00');
+      expect(day('Monday').getAttribute('aria-pressed')).toBe('true');
+      expect(day('Saturday').getAttribute('aria-pressed')).toBe('false');
+
+      await fireEvent.click(day('Saturday'));
+      await vi.waitFor(() => expect(store.settings?.speed_schedule.days).toEqual([1, 2, 3, 4, 5, 6]));
+      await fireEvent.click(day('Monday'));
+      await vi.waitFor(() => expect(store.settings?.speed_schedule.days).toEqual([2, 3, 4, 5, 6]));
+      expect(day('Monday').getAttribute('aria-pressed')).toBe('false');
+
+      // An end before the start is the next day's.
+      await fireEvent.change(field('Slow limits start at'), { target: { value: '22:00' } });
+      await fireEvent.change(field('Slow limits end at'), { target: { value: '07:00' } });
+      await vi.waitFor(() =>
+        expect(store.settings?.speed_schedule).toMatchObject({ from: 22 * 60, to: 7 * 60 })
+      );
+      await vi.waitFor(() =>
+        expect(row.textContent).toContain(
+          `Tuesday to Saturday, from ${clock(22 * 60)} until ${clock(7 * 60)} the next day.`
+        )
+      );
+
+      // A field that was emptied goes back to the time it had.
+      const end = field('Slow limits end at');
+      await fireEvent.change(end, { target: { value: '' } });
+      expect(end.value).toBe('07:00');
+      expect(store.settings?.speed_schedule.to).toBe(7 * 60);
+
+      await store.patchSettings({ speed_schedule: { ...store.settings!.speed_schedule, days: [] } });
+      await vi.waitFor(() => expect(row.textContent).toContain('Pick at least one day.'));
+
+      await store.patchSettings({
+        speed_schedule: { enabled: false, days: [1, 2, 3, 4, 5], from: 9 * 60, to: 17 * 60 }
+      });
+      await store.setSlowLimits(false);
     });
   });
 });

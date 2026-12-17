@@ -384,6 +384,87 @@ describe('store', () => {
   });
 });
 
+describe('speed limits', () => {
+  const tick = (limits: typeof store.limits) =>
+    listeners.get('greenhouse://tick')?.({
+      payload: { torrents: store.torrents, pending: [], session: store.session, limits }
+    });
+
+  it('knows which pair is in force from the start', () => {
+    expect(store.limits).toEqual({ slow: false, download_kbps: 0, upload_kbps: 4096, next: null });
+  });
+
+  it('switches the slow limits by hand, and says so when asked to', async () => {
+    const before = store.toasts.length;
+    await store.setSlowLimits(true);
+    expect(store.limits).toEqual({ slow: true, download_kbps: 1024, upload_kbps: 256, next: null });
+    expect(store.toasts.length).toBe(before);
+
+    await store.setSlowLimits(false, true);
+    expect(store.limits.slow).toBe(false);
+    expect(store.toasts.at(-1)).toMatchObject({
+      text: 'Slow limits off',
+      detail: 'No limit down, 4.0 MB/s up'
+    });
+    await store.setSlowLimits(true, true);
+    expect(store.toasts.at(-1)).toMatchObject({
+      text: 'Slow limits on',
+      detail: '1.0 MB/s down, 256 KB/s up'
+    });
+
+    vi.spyOn(api, 'setSlowLimits').mockRejectedValueOnce('the engine is gone');
+    await store.setSlowLimits(false);
+    expect(store.limits.slow).toBe(true);
+    expect(store.toasts.at(-1)?.text).toBe('Could not switch the speed limits');
+    await store.setSlowLimits(false);
+  });
+
+  it('follows the pair in force as its numbers are edited', async () => {
+    await store.setSlowLimits(true);
+    await store.patchSettings({ slow_download_limit_kbps: 300, slow_upload_limit_kbps: 0 });
+    expect(store.limits).toMatchObject({ slow: true, download_kbps: 300, upload_kbps: 0 });
+
+    // The other pair is not in force, so nothing changes yet.
+    await store.patchSettings({ upload_limit_kbps: 2048 });
+    expect(store.limits).toMatchObject({ slow: true, download_kbps: 300, upload_kbps: 0 });
+    await store.setSlowLimits(false);
+    expect(store.limits).toMatchObject({ slow: false, download_kbps: 0, upload_kbps: 2048 });
+
+    await store.patchSettings({
+      upload_limit_kbps: 4096,
+      slow_download_limit_kbps: 1024,
+      slow_upload_limit_kbps: 256
+    });
+  });
+
+  it('hears from the engine when the tray or the schedule switched them', () => {
+    const was = store.limits;
+    const next = { weekday: 4, minute: 17 * 60, within_a_day: true };
+    tick({ slow: true, download_kbps: 1024, upload_kbps: 256, next });
+    expect(store.limits).toEqual({ slow: true, download_kbps: 1024, upload_kbps: 256, next });
+
+    // An engine that says nothing about limits changes nothing.
+    listeners.get('greenhouse://tick')?.({
+      payload: { torrents: store.torrents, pending: [], session: store.session }
+    });
+    expect(store.limits.slow).toBe(true);
+    tick(was);
+  });
+
+  it('goes slow at once when a schedule that covers now is switched on', async () => {
+    const off = store.settings!.speed_schedule;
+    await store.patchSettings({
+      speed_schedule: { enabled: true, days: [0, 1, 2, 3, 4, 5, 6], from: 0, to: 0 }
+    });
+    expect(store.limits).toMatchObject({ slow: true, next: null });
+
+    // With the schedule off again the switch stays where it is.
+    await store.patchSettings({ speed_schedule: off });
+    expect(store.limits.slow).toBe(true);
+    await store.setSlowLimits(false);
+  });
+});
+
 describe('updates', () => {
   it('offers a newer release and installs it on request', async () => {
     offer('9.9.9');

@@ -1,11 +1,13 @@
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api';
 import { NO_LABEL, trackerHostKey } from './labels';
+import { nextChange, pairText } from './limits';
 import { checkForUpdate, relaunch, type UpdateHandle } from './updates';
 import type {
   ActivityEntry,
   CommitResult,
   Label,
+  LimitsStatus,
   PendingAdd,
   ProxyInUse,
   SessionSummary,
@@ -98,6 +100,8 @@ class Store {
   /** Entries that arrived while the activity view was not open. */
   unseenActivity = $state(0);
   session = $state.raw<SessionSummary>(EMPTY_SESSION);
+  /** Which pair of speed limits is in force. */
+  limits = $state.raw<LimitsStatus>({ slow: false, download_kbps: 0, upload_kbps: 0, next: null });
   settings = $state<Settings | null>(null);
   /** The network settings the running engine was started with. */
   private appliedNetwork = $state('');
@@ -426,6 +430,7 @@ class Store {
     this.boundInterface = boot.bound_interface;
     this.proxy = boot.proxy;
     this.proxyOnlySupported = boot.proxy_only_supported;
+    this.limits = boot.limits;
     this.selfUpdates = boot.self_updates;
     this.appliedNetwork = networkKey(boot.settings);
     for (const warning of boot.warnings) this.toast('Check your network settings', 'bad', warning);
@@ -436,12 +441,18 @@ class Store {
     this.take(await api.listTorrents());
     this.ready = true;
 
-    await listen<{ torrents: TorrentRow[]; pending: PendingAdd[]; session: SessionSummary }>(
+    await listen<{
+      torrents: TorrentRow[];
+      pending: PendingAdd[];
+      session: SessionSummary;
+      limits?: LimitsStatus;
+    }>(
       'greenhouse://tick',
       (event) => {
         this.take(event.payload.torrents);
         this.pending = event.payload.pending;
         this.session = event.payload.session;
+        if (event.payload.limits) this.limits = event.payload.limits;
         this.recordActivity(
           event.payload.session.download_speed,
           event.payload.session.upload_speed
@@ -603,17 +614,25 @@ class Store {
   /**
    * Changes some settings and says whether they were saved. Changes are saved
    * one after another, so one made while another is on its way is not lost.
-   * A change that cannot be saved is undone and reported.
+   * A change given as a function is worked out from the settings as they are
+   * when its turn comes. A change that cannot be saved is undone and reported.
    */
-  patchSettings(patch: Partial<Settings>, what = 'that setting'): Promise<boolean> {
-    const done = this.saving.then(() => this.savePatch(patch, what));
+  patchSettings(
+    change: Partial<Settings> | ((now: Settings) => Partial<Settings>),
+    what = 'that setting'
+  ): Promise<boolean> {
+    const done = this.saving.then(() => this.savePatch(change, what));
     this.saving = done.catch(() => {});
     return done;
   }
 
-  private async savePatch(patch: Partial<Settings>, what: string): Promise<boolean> {
+  private async savePatch(
+    change: Partial<Settings> | ((now: Settings) => Partial<Settings>),
+    what: string
+  ): Promise<boolean> {
     const before = this.settings;
     if (!before) return false;
+    const patch = typeof change === 'function' ? change(before) : change;
     // Shown at once, and put back if the save fails.
     this.settings = { ...before, ...patch };
     try {
@@ -625,7 +644,28 @@ class Store {
     }
     this.applyChrome();
     if ('check_updates' in patch) this.scheduleUpdateChecks();
+    if (LIMIT_SETTINGS.some((key) => key in patch)) {
+      this.limits = await api.speedLimits().catch(() => this.limits);
+    }
     return true;
+  }
+
+  /**
+   * Switches the slow limits on or off by hand. Against a schedule the choice
+   * holds until the schedule next turns. `announce` says what came of it, for
+   * when it was not done from the switch itself.
+   */
+  async setSlowLimits(slow: boolean, announce = false) {
+    try {
+      const limits = await api.setSlowLimits(slow);
+      this.limits = limits;
+      if (!announce) return;
+      const pair = pairText(limits.download_kbps, limits.upload_kbps);
+      const detail = [pair[0].toUpperCase() + pair.slice(1), nextChange(limits)];
+      this.toast(`Slow limits ${limits.slow ? 'on' : 'off'}`, 'info', detail.filter(Boolean).join(', '));
+    } catch (e) {
+      this.toast('Could not switch the speed limits', 'bad', String(e));
+    }
   }
 
   toast(
@@ -750,6 +790,15 @@ class Store {
     if (this.anchor !== null && !kept.has(this.anchor)) this.anchor = this.cursor;
   }
 }
+
+/** The settings that decide which speed limits are in force. */
+const LIMIT_SETTINGS: (keyof Settings)[] = [
+  'download_limit_kbps',
+  'upload_limit_kbps',
+  'slow_download_limit_kbps',
+  'slow_upload_limit_kbps',
+  'speed_schedule'
+];
 
 const FILTERS: Filter[] = ['all', 'downloading', 'seeding', 'paused', 'finished', 'issues'];
 

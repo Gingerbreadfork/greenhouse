@@ -16,6 +16,7 @@ mod scrape;
 mod seeding;
 mod supervisor;
 mod settings;
+mod speed;
 mod stream;
 mod torrentsrc;
 mod trackercheck;
@@ -38,6 +39,7 @@ struct Tick {
     torrents: Vec<engine::TorrentRow>,
     pending: Vec<commands::PendingAdd>,
     session: engine::SessionSummary,
+    limits: speed::Status,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -104,9 +106,13 @@ pub fn run() {
                 let _ = settings::save(&paths.settings_file(), &loaded);
             }
 
+            let speed =
+                speed::Switch::load(paths.speed_file(), &loaded, speed::LocalTime::now());
+            let slow = speed.status().slow;
             let build = |settings: settings::Settings| {
                 let paths = paths.clone();
-                async move { engine::build_session(&paths, &settings).await }
+                let limits = speed::in_force(&settings, slow);
+                async move { engine::build_session(&paths, &settings, limits).await }
             };
             let (mut engine, applied) =
                 tauri::async_runtime::block_on(commands::start_engine_with(&loaded, build))?;
@@ -128,6 +134,7 @@ pub fn run() {
                 engine,
                 restarting: tokio::sync::Mutex::new(()),
                 settings: RwLock::new(loaded),
+                speed: Mutex::new(speed),
                 paths,
                 staged: Mutex::new(HashMap::new()),
                 resolving: Mutex::new(HashMap::new()),
@@ -213,6 +220,8 @@ pub fn run() {
             commands::restore_torrent,
             commands::move_torrents,
             commands::torrents_elsewhere,
+            commands::speed_limits,
+            commands::set_slow_limits,
         ])
         .build(tauri::generate_context!())
         .expect("error while starting Greenhouse")
@@ -233,12 +242,22 @@ fn spawn_ticker(app: tauri::AppHandle) {
         // A tick that ran long is followed by one tick, not a burst of them.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut supervisor = supervisor::Supervisor::default();
+        let mut minute = None;
         loop {
             interval.tick().await;
             let state = match app.try_state::<AppState>() {
                 Some(s) => s,
                 None => continue,
             };
+            // The speed schedule turns on the minute, so one look in each is enough.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs() / 60);
+            if minute != Some(now) {
+                minute = Some(now);
+                speed::apply(&state);
+            }
+            let limits = state.speed.lock().status();
             let session = state.session();
             let torrents = engine::collect_rows(&session);
             supervisor.tick(&app, &state, &torrents).await;
@@ -246,7 +265,7 @@ fn spawn_ticker(app: tauri::AppHandle) {
             let (down, up) = torrents
                 .iter()
                 .fold((0, 0), |(d, u), t| (d + t.download_speed, u + t.upload_speed));
-            background::show_speeds(&app, down, up);
+            background::show_status(&app, down, up, limits.slow);
 
             // A hidden window has nothing to draw.
             let visible = app
@@ -256,13 +275,13 @@ fn spawn_ticker(app: tauri::AppHandle) {
             if !visible {
                 continue;
             }
-            let session_summary = engine::session_summary(&session, &state.settings.read());
             let _ = app.emit(
                 "greenhouse://tick",
                 Tick {
                     torrents: commands::rows_with_totals(&state),
                     pending: commands::pending_adds(&state),
-                    session: session_summary,
+                    session: engine::session_summary(&session),
+                    limits,
                 },
             );
         }

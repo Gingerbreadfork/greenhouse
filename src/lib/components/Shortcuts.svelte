@@ -1,5 +1,6 @@
 <script lang="ts">
   import Sheet from './Sheet.svelte';
+  import { SLOW_LIMITS_KEYS } from '../limits';
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -30,6 +31,7 @@
       title: 'Adding',
       rows: [
         [['Ctrl', 'O'], 'Choose a torrent file'],
+        [SLOW_LIMITS_KEYS, 'Switch the slow speed limits on or off'],
         [['Ctrl', 'Q'], 'Quit Greenhouse'],
         [['Ctrl', 'V'], 'Paste a magnet link into the search bar'],
         [['Drop'], 'Drop .torrent files anywhere in the window']

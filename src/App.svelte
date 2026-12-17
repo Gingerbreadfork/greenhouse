@@ -506,6 +506,10 @@
       event.preventDefault();
       pickFiles();
     }
+    if (event.key === 'l' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      void store.setSlowLimits(!store.limits.slow, true);
+    }
     if (event.key === '?' || (event.key === '/' && event.shiftKey)) {
       event.preventDefault();
       shortcuts = true;

@@ -2,11 +2,14 @@
   let {
     checked = $bindable(false),
     label,
+    name,
     disabled = false,
     onchange
   }: {
     checked?: boolean;
     label?: string;
+    /** What the switch is called when it has no label of its own. */
+    name?: string;
     disabled?: boolean;
     onchange?: (checked: boolean) => void;
   } = $props();
@@ -16,6 +19,7 @@
   <input
     type="checkbox"
     role="switch"
+    aria-label={name}
     bind:checked
     {disabled}
     onchange={(e) => onchange?.(e.currentTarget.checked)}

@@ -48,6 +48,12 @@ pub struct Settings {
     pub confirm_remove: bool,
     pub download_limit_kbps: u32,
     pub upload_limit_kbps: u32,
+    /// The limits in force while the slow limits are switched on. 0 means
+    /// unlimited.
+    pub slow_download_limit_kbps: u32,
+    pub slow_upload_limit_kbps: u32,
+    /// When the slow limits come on by themselves.
+    pub speed_schedule: crate::speed::Schedule,
 
     // Network. These are fixed when the session starts, so changing them
     // takes effect the next time Greenhouse runs.
@@ -114,6 +120,9 @@ impl Default for Settings {
             confirm_remove: true,
             download_limit_kbps: 0,
             upload_limit_kbps: 0,
+            slow_download_limit_kbps: 1024,
+            slow_upload_limit_kbps: 256,
+            speed_schedule: Default::default(),
             listen_port: 0,
             enable_upnp: true,
             transport: "tcp".into(),
@@ -284,6 +293,11 @@ impl Paths {
     /// Which label each torrent carries.
     pub fn labels_file(&self) -> PathBuf {
         self.data_dir.join("labels.json")
+    }
+
+    /// Whether the slow speed limits were left switched on.
+    pub fn speed_file(&self) -> PathBuf {
+        self.data_dir.join("speed-limits.json")
     }
 
     /// The downloaded copy of the peer blocklist the engine reads at launch.
@@ -715,6 +729,40 @@ mod tests {
         let saved = Settings { proxy, ..Default::default() };
         save(&file, &saved).unwrap();
         assert_eq!(load(&file).0.proxy, saved.proxy);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn settings_saved_before_the_slow_limits_existed_load_with_them_ready() {
+        let dir = std::env::temp_dir().join(format!("gh-settings-speed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let old = r#"{ "download_dir": "/films", "download_limit_kbps": 0, "upload_limit_kbps": 4096 }"#;
+        std::fs::write(&file, old).unwrap();
+
+        let (read, note) = load(&file);
+        assert_eq!(note, None);
+        assert_eq!((read.download_limit_kbps, read.upload_limit_kbps), (0, 4096));
+        assert_eq!((read.slow_download_limit_kbps, read.slow_upload_limit_kbps), (1024, 256));
+        assert_eq!(read.speed_schedule, crate::speed::Schedule::default());
+        assert!(!read.speed_schedule.enabled);
+
+        // A schedule that was only half written keeps what it has.
+        let partial = r#"{ "slow_upload_limit_kbps": 0, "speed_schedule": { "enabled": true, "from": 1320 } }"#;
+        std::fs::write(&file, partial).unwrap();
+        let (read, note) = load(&file);
+        assert_eq!(note, None);
+        assert_eq!((read.slow_download_limit_kbps, read.slow_upload_limit_kbps), (1024, 0));
+        let schedule = &read.speed_schedule;
+        assert!(schedule.enabled);
+        assert_eq!((schedule.days.as_slice(), schedule.from, schedule.to), (&[1, 2, 3, 4, 5][..], 1320, 1020));
+
+        let saved = Settings {
+            speed_schedule: crate::speed::Schedule { enabled: true, days: vec![0, 6], from: 60, to: 30 },
+            ..Default::default()
+        };
+        save(&file, &saved).unwrap();
+        assert_eq!(load(&file).0.speed_schedule, saved.speed_schedule);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -6,7 +6,16 @@
   import { api } from '../api';
   import { bytes, uptime } from '../format';
   import { portOf, proxyReady, proxyTestText } from '../proxy';
-  import type { BlocklistStatus, NetInterface, ProxySettings } from '../types';
+  import {
+    DAY_NAMES,
+    SLOW_LIMITS_KEYS,
+    WEEK,
+    minutesOf,
+    nextChange,
+    scheduleText,
+    timeValue
+  } from '../limits';
+  import type { BlocklistStatus, NetInterface, ProxySettings, SpeedSchedule } from '../types';
 
   const settings = $derived(store.settings!);
 
@@ -151,6 +160,31 @@
     } finally {
       testing = false;
     }
+  }
+
+  const schedule = $derived(settings.speed_schedule);
+  const limitsChange = $derived(nextChange(store.limits));
+
+  /** Changes part of the schedule, on top of a change that is still being saved. */
+  function patchSchedule(change: (now: SpeedSchedule) => Partial<SpeedSchedule>) {
+    return store.patchSettings(
+      ({ speed_schedule: now }) => ({ speed_schedule: { ...now, ...change(now) } }),
+      'the schedule'
+    );
+  }
+
+  function toggleDay(day: number) {
+    void patchSchedule(({ days }) => ({
+      days: days.includes(day) ? days.filter((d) => d !== day) : [...days, day].sort()
+    }));
+  }
+
+  /** Takes a time from its field, and puts the field back when it holds none. */
+  function setTime(event: Event, edge: 'from' | 'to') {
+    const field = event.currentTarget as HTMLInputElement;
+    const minute = minutesOf(field.value);
+    if (minute === null) field.value = timeValue(schedule[edge]);
+    else void patchSchedule(() => ({ [edge]: minute }));
   }
 
   async function chooseFolder(title: string): Promise<string | null> {
@@ -421,7 +455,7 @@
     <div class="field">
       <div class="field-text">
         <span class="label">Download limit</span>
-        <span class="hint">Leave empty for no limit.</span>
+        <span class="hint">For all torrents together. Leave empty for no limit.</span>
       </div>
       <div class="rate">
         <input
@@ -458,6 +492,120 @@
         <span class="unit">KB/s</span>
       </div>
     </div>
+    <div class="field wrap">
+      <div class="field-text">
+        <span class="label">Slow limits</span>
+        <span class="hint">
+          {#if store.limits.slow}
+            In force now{limitsChange ? `, ${limitsChange}` : ''}.
+          {:else}
+            A second pair of limits, for when the connection is wanted for something
+            else{limitsChange ? `. They come on ${limitsChange}` : ''}.
+          {/if}
+          Also switched from the top bar, the tray menu and with {SLOW_LIMITS_KEYS.join(' ')}.
+        </span>
+      </div>
+      <Switch
+        name="Slow limits"
+        checked={store.limits.slow}
+        onchange={(on) => store.setSlowLimits(on)}
+      />
+    </div>
+    <div class="field">
+      <div class="field-text">
+        <span class="label">Slow download limit</span>
+        <span class="hint">Leave empty to slow uploads only.</span>
+      </div>
+      <div class="rate">
+        <input
+          type="number"
+          min="0"
+          step="64"
+          value={settings.slow_download_limit_kbps || ''}
+          placeholder="Unlimited"
+          aria-label="Slow download limit in kilobytes per second"
+          onchange={(e) => store.patchSettings({ slow_download_limit_kbps: number(e) })}
+        />
+        <span class="unit">KB/s</span>
+      </div>
+    </div>
+    <div class="field">
+      <div class="field-text">
+        <span class="label">Slow upload limit</span>
+        <span class="hint">Leave empty to slow downloads only.</span>
+      </div>
+      <div class="rate">
+        <input
+          type="number"
+          min="0"
+          step="64"
+          value={settings.slow_upload_limit_kbps || ''}
+          placeholder="Unlimited"
+          aria-label="Slow upload limit in kilobytes per second"
+          onchange={(e) => store.patchSettings({ slow_upload_limit_kbps: number(e) })}
+        />
+        <span class="unit">KB/s</span>
+      </div>
+    </div>
+    <div class="field wrap">
+      <div class="field-text">
+        <span class="label">Switch to the slow limits by the clock</span>
+        <span class="hint">
+          {#if schedule.enabled}
+            {scheduleText(schedule)} Switch by hand in between and it stays that way until the
+            next start or end.
+          {:else}
+            Turns them on and off at the same times each week.
+          {/if}
+        </span>
+      </div>
+      <Switch
+        name="Switch to the slow limits by the clock"
+        checked={schedule.enabled}
+        onchange={(on) => patchSchedule(() => ({ enabled: on }))}
+      />
+    </div>
+    {#if schedule.enabled}
+      <div class="field">
+        <div class="field-text">
+          <span class="label">On these days</span>
+          <span class="hint">A night counts as the day it starts on.</span>
+        </div>
+        <div class="segments" role="group" aria-label="Days the slow limits start on">
+          {#each WEEK as day (day)}
+            <button
+              class={{ on: schedule.days.includes(day) }}
+              aria-pressed={schedule.days.includes(day)}
+              aria-label={DAY_NAMES[day]}
+              onclick={() => toggleDay(day)}
+            >
+              {DAY_NAMES[day].slice(0, 3)}
+            </button>
+          {/each}
+        </div>
+      </div>
+      <div class="field">
+        <div class="field-text">
+          <span class="label">From and until</span>
+          <span class="hint">By this computer's clock.</span>
+        </div>
+        <div class="times">
+          <input
+            type="time"
+            value={timeValue(schedule.from)}
+            aria-label="Slow limits start at"
+            onchange={(e) => setTime(e, 'from')}
+          />
+          <span class="unit">until</span>
+          <input
+            type="time"
+            value={timeValue(schedule.to)}
+            aria-label="Slow limits end at"
+            onchange={(e) => setTime(e, 'to')}
+          />
+        </div>
+      </div>
+    {/if}
   </section>
 
   <section class="group">
@@ -1091,6 +1239,26 @@
   .rate input::-webkit-inner-spin-button { appearance: none; margin: 0; }
 
   .unit { font-size: 11.5px; color: var(--ink-faint); }
+
+  .times {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .times input {
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    background: var(--ground);
+    color: var(--ink);
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .times input:focus { outline: none; border-color: var(--accent); }
 
   .picker {
     flex: none;

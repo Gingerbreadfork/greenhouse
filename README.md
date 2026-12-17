@@ -228,10 +228,26 @@ launches.
 <img src="docs/screenshots/statistics.png" alt="The statistics page, with session totals and a throughput chart" width="100%">
 
 **Network.** Port, UPnP, transport and per-torrent peer limits. Speed limits
-that apply the moment you set them; the rest apply with one button, which
-restarts the engine in place without relaunching. With no peer limit set, each
+that apply the moment you set them, and stay as they are when the engine
+restarts; the rest apply with one button, which restarts the engine in place
+without relaunching. With no peer limit set, each
 torrent uses fewer peers when the system allows only a few open files. DHT and
 local peer discovery are on.
+
+**Slow limits.** A second pair of speed limits, for a video call or the
+working day, so you do not have to retype numbers. Switch to it from the top
+bar, the tray menu or with <kbd>Ctrl</kbd> <kbd>L</kbd>, and back the same way.
+While it is on the top bar says so, and it is still on the next time
+Greenhouse starts. Either limit of the pair can be left empty, so slow can mean
+uploads held back and downloads left free.
+
+A schedule can do the switching: pick the days, and a time to start and to
+end by your computer's clock. An end before the start is the next day's, so
+22:00 until 07:00 on Friday runs into Saturday morning. Switch by hand in
+between and your choice holds until the schedule next starts or ends, and the
+top bar says when that is. Greenhouse started in the middle of a slow spell
+starts slow. When the clocks change, or the clock is set, the schedule goes by
+the time the clock then shows. Both pairs are for all torrents together.
 
 **Blocklist.** Point Greenhouse at a P2P-format blocklist, plain or gzipped,
 and peers on it are refused. The list is downloaded again each day and used
@@ -261,7 +277,8 @@ torrent: turn the switch off and its UDP trackers are in use again.
 
 **In the background.** Let Greenhouse keep running when you close its window,
 with a tray icon where the desktop shows one, and start it quietly at login.
-The tray menu shows the current speeds and can pause or resume everything.
+The tray menu shows the current speeds, can pause or resume everything, and
+switches the slow limits.
 Opening it again from your apps brings the window back.
 
 **Desktop fit.** Registers as a handler for magnet links and `.torrent` files,
@@ -290,6 +307,7 @@ app.
 | <kbd>Esc</kbd> | Clear the selection, or close a panel |
 | <kbd>Ctrl</kbd> <kbd>O</kbd> | Choose a torrent file |
 | <kbd>Ctrl</kbd> <kbd>V</kbd> | Paste a magnet link into the search bar |
+| <kbd>Ctrl</kbd> <kbd>L</kbd> | Switch the slow speed limits on or off |
 | <kbd>Ctrl</kbd> <kbd>Q</kbd> | Quit |
 
 Double-click opens a torrent's folder. Right-click opens the full menu,
@@ -384,6 +402,7 @@ engine and no network. This is how the design was built and reviewed.
 pnpm preview:dev     # http://localhost:4173
                      # ?empty=1 first-run state · ?idle=1 no traffic · ?slow=1 slow start
                      # ?proxy=1 behind a proxy · ?proxy=only with nothing but the proxy
+                     # ?limits=slow slow limits on · ?limits=clock on by a schedule
 ```
 
 `vite.preview.config.ts` aliases the Tauri APIs to mocks in `preview/mocks`, so
@@ -424,6 +443,7 @@ src-tauri/src/
   feeds.rs, watch.rs     feeds and the watch folder
   stream.rs              the local server players stream unfinished files from
   seeding.rs             seeding limits and upload totals
+  speed.rs               the two pairs of speed limits, and the switch and schedule between them
   labels.rs              labels, and which torrent carries which
   activity.rs            the activity log
   background.rs          tray icon, running with the window closed, start at login
@@ -463,6 +483,10 @@ written, which rules out spaces and a few characters such as `@`, `:`, `/`
 and `%`. Greenhouse refuses one when you type it and says which character. A
 proxy given as a bare IPv6 address cannot be used; give its host name or its
 IPv4 address.
+
+**Speed limits are not set per torrent.** The two pairs of limits cover all
+torrents together. The engine cannot change one torrent's limit while it
+runs, so Greenhouse does not offer limits for a torrent or a label.
 
 ---
 

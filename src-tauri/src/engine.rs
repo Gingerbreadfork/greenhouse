@@ -1,4 +1,3 @@
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -11,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::announces::{self, TrackerProblem, TrackerStatus};
 use crate::proxy::{self, Route};
 use crate::settings::{Paths, Settings};
+use crate::speed::Limits;
 
 /// Which transports the session speaks.
 fn listener_mode(transport: &str) -> ListenerMode {
@@ -225,6 +225,7 @@ fn peer_limit(setting: u32, open_files: Option<u64>) -> Option<usize> {
 fn session_options(
     paths: &Paths,
     settings: &Settings,
+    limits: Limits,
     bind_device_name: Option<String>,
     blocklist_url: Option<String>,
     proxy: Option<&Route>,
@@ -258,10 +259,7 @@ fn session_options(
             proxy_url: Some(route.url.clone()),
             ..Default::default()
         }),
-        ratelimits: librqbit::limits::LimitsConfig {
-            upload_bps: kbps_to_bps(settings.upload_limit_kbps),
-            download_bps: kbps_to_bps(settings.download_limit_kbps),
-        },
+        ratelimits: limits.config(),
         client_name_and_version: Some(format!("Greenhouse {}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     }
@@ -296,7 +294,8 @@ async fn start_session(
     }
 }
 
-pub async fn build_session(paths: &Paths, settings: &Settings) -> Result<Engine> {
+/// Starts the engine with these settings and the speed limits in force.
+pub async fn build_session(paths: &Paths, settings: &Settings, limits: Limits) -> Result<Engine> {
     let (route, proxy_warnings) =
         proxy::route(&settings.proxy).context("could not set up the proxy")?;
     // With nothing but the proxy in use there is no interface left to choose.
@@ -312,7 +311,8 @@ pub async fn build_session(paths: &Paths, settings: &Settings) -> Result<Engine>
         settings.download_dir.clone().into(),
         blocklist_source(paths, settings),
         |blocklist| {
-            session_options(paths, settings, bind_device_name.clone(), blocklist, route.as_ref())
+            let device = bind_device_name.clone();
+            session_options(paths, settings, limits, device, blocklist, route.as_ref())
         },
     )
     .await
@@ -335,10 +335,6 @@ pub async fn build_session(paths: &Paths, settings: &Settings) -> Result<Engine>
             .map(|warning| proxy::scrub(&warning))
             .collect(),
     })
-}
-
-pub fn kbps_to_bps(kbps: u32) -> Option<NonZeroU32> {
-    NonZeroU32::new(kbps.saturating_mul(1024))
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -555,6 +551,7 @@ pub struct SessionSummary {
     pub uptime_seconds: u64,
     pub dht_nodes: Option<usize>,
     pub listen_port: Option<u16>,
+    /// The limits the engine is holding to now. 0 means unlimited.
     pub download_limit_kbps: u32,
     pub upload_limit_kbps: u32,
     pub fetched_bytes: u64,
@@ -568,8 +565,10 @@ pub struct SessionSummary {
     pub connect_errors: u64,
 }
 
-pub fn session_summary(session: &Arc<Session>, settings: &Settings) -> SessionSummary {
+pub fn session_summary(session: &Arc<Session>) -> SessionSummary {
     let stats = session.stats_snapshot();
+    let limits = session.ratelimits.get_config();
+    let kbps = |limit: Option<std::num::NonZeroU32>| limit.map_or(0, |bps| bps.get() / 1024);
     let tcp = &stats.connections.tcp;
     let utp = &stats.connections.utp;
     let socks = &stats.connections.socks;
@@ -598,8 +597,8 @@ pub fn session_summary(session: &Arc<Session>, settings: &Settings) -> SessionSu
             stats.routing_table_size + stats.routing_table_size_v6
         }),
         listen_port: session.announce_port(),
-        download_limit_kbps: settings.download_limit_kbps,
-        upload_limit_kbps: settings.upload_limit_kbps,
+        download_limit_kbps: kbps(limits.download_bps),
+        upload_limit_kbps: kbps(limits.upload_bps),
     }
 }
 
@@ -874,12 +873,38 @@ mod tests {
         proxy::Proxy { enabled: true, host: host.into(), ..Default::default() }
     }
 
+    fn usual(settings: &Settings) -> Limits {
+        crate::speed::in_force(settings, false)
+    }
+
+    /// The engine starts with whichever pair of limits is in force.
+    #[test]
+    fn the_engine_starts_with_the_limits_in_force() {
+        let paths = scratch_paths("options-limits");
+        let settings = Settings {
+            download_limit_kbps: 0,
+            upload_limit_kbps: 4096,
+            slow_download_limit_kbps: 512,
+            slow_upload_limit_kbps: 0,
+            ..Default::default()
+        };
+        let started_with = |slow| {
+            let limits = crate::speed::in_force(&settings, slow);
+            let options = session_options(&paths, &settings, limits, None, None, None);
+            let bps = |limit: Option<std::num::NonZeroU32>| limit.map(|bps| bps.get());
+            (bps(options.ratelimits.download_bps), bps(options.ratelimits.upload_bps))
+        };
+
+        assert_eq!(started_with(false), (None, Some(4096 * 1024)));
+        assert_eq!(started_with(true), (Some(512 * 1024), None));
+    }
+
     #[test]
     fn with_the_proxy_off_the_engine_connects_as_it_always_did() {
         let paths = scratch_paths("options-off");
         let settings = Settings { listen_port: 4242, ..Default::default() };
 
-        let options = session_options(&paths, &settings, Some("wg0".into()), None, None);
+        let options = session_options(&paths, &settings, usual(&settings), Some("wg0".into()), None, None);
 
         assert!(options.connect.is_none());
         assert!(options.dht.is_some());
@@ -898,7 +923,7 @@ mod tests {
         let settings = Settings { proxy: proxy_at("proxy.example"), ..Default::default() };
         let route = route_to(&settings.proxy, false);
 
-        let options = session_options(&paths, &settings, Some("wg0".into()), None, Some(&route));
+        let options = session_options(&paths, &settings, usual(&settings), Some("wg0".into()), None, Some(&route));
 
         let connect = options.connect.unwrap();
         assert_eq!(connect.proxy_url.as_deref(), Some("socks5://proxy.example:1080"));
@@ -923,7 +948,7 @@ mod tests {
         };
         let route = route_to(&settings.proxy, true);
 
-        let options = session_options(&paths, &settings, Some("wg0".into()), None, Some(&route));
+        let options = session_options(&paths, &settings, usual(&settings), Some("wg0".into()), None, Some(&route));
 
         assert_eq!(
             options.connect.unwrap().proxy_url.as_deref(),
@@ -1017,10 +1042,10 @@ mod tests {
         assert!(tracker_heard.lock().len() <= went_to(tracker));
         assert!(peer_heard.lock().len() <= went_to(peer));
         until("no connection through the proxy was counted", || {
-            session_summary(&session, &settings).connect_socks > 0
+            session_summary(&session).connect_socks > 0
         })
         .await;
-        assert_eq!(session_summary(&session, &settings).connect_tcp, 0);
+        assert_eq!(session_summary(&session).connect_tcp, 0);
     }
 
     /// When the proxy turns the engine away, the announce is not sent some
@@ -1062,7 +1087,7 @@ mod tests {
             ..Default::default()
         };
 
-        let engine = build_session(&paths, &settings).await.unwrap();
+        let engine = build_session(&paths, &settings, usual(&settings)).await.unwrap();
 
         assert!(engine.warnings.is_empty(), "{:?}", engine.warnings);
         assert_eq!(engine.bound_interface.as_deref(), Some("lo"));
@@ -1070,7 +1095,7 @@ mod tests {
         assert_eq!(engine.session.announce_port(), None);
         let running = Running::new(engine, settings.clone());
         assert!(running.proxy_only());
-        let summary = session_summary(&running.session, &settings);
+        let summary = session_summary(&running.session);
         assert_eq!((summary.dht_nodes, summary.listen_port), (None, None));
 
         add(&running.session, "only", tracker).await;
