@@ -7,7 +7,13 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::TorrentRow;
-use crate::settings::Settings;
+
+/// When a torrent stops seeding. Zero in either place means never.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeedLimits {
+    pub ratio: f64,
+    pub minutes: u32,
+}
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -85,24 +91,24 @@ impl SeedLedger {
     }
 
     /// The limit a seeding torrent has reached, if any, in words.
-    pub fn limit_reached(&self, row: &TorrentRow, settings: &Settings) -> Option<String> {
+    pub fn limit_reached(&self, row: &TorrentRow, limits: SeedLimits) -> Option<String> {
         if row.state != "seeding" {
             return None;
         }
         let record = self.records.get(&row.info_hash).filter(|r| !r.done)?;
-        over_limit(record, row, settings)
+        over_limit(record, row, limits)
     }
 
     /// Puts a torrent the limits stopped back under them once it is short of
     /// every limit again, as it is after a limit is raised.
-    pub fn rearm(&mut self, row: &TorrentRow, settings: &Settings) {
-        if settings.seed_ratio_limit <= 0.0 && settings.seed_time_limit_minutes == 0 {
+    pub fn rearm(&mut self, row: &TorrentRow, limits: SeedLimits) {
+        if limits.ratio <= 0.0 && limits.minutes == 0 {
             return;
         }
         let Some(record) = self.records.get_mut(&row.info_hash).filter(|r| r.done) else {
             return;
         };
-        if over_limit(record, row, settings).is_none() {
+        if over_limit(record, row, limits).is_none() {
             record.done = false;
             self.dirty = true;
         }
@@ -129,13 +135,11 @@ impl SeedLedger {
 }
 
 /// The limit a torrent's totals have reached, if any, in words.
-fn over_limit(record: &SeedRecord, row: &TorrentRow, settings: &Settings) -> Option<String> {
-    if settings.seed_ratio_limit > 0.0
-        && ratio(record.uploaded, row.progress_bytes) >= settings.seed_ratio_limit
-    {
-        return Some(format!("Reached a ratio of {}", settings.seed_ratio_limit));
+fn over_limit(record: &SeedRecord, row: &TorrentRow, limits: SeedLimits) -> Option<String> {
+    if limits.ratio > 0.0 && ratio(record.uploaded, row.progress_bytes) >= limits.ratio {
+        return Some(format!("Reached a ratio of {}", limits.ratio));
     }
-    let minutes = settings.seed_time_limit_minutes;
+    let minutes = limits.minutes;
     if minutes > 0 && record.seeded_ms >= u64::from(minutes) * 60_000 {
         return Some(format!("Seeded for {}", span(minutes)));
     }
@@ -191,16 +195,14 @@ mod tests {
             stopped: state != "seeding",
             waiting_for_space: false,
             queued: false,
+            label: None,
+            tracker_hosts: Vec::new(),
             downloaded_now: 0,
         }
     }
 
-    fn limits(ratio: f64, minutes: u32) -> Settings {
-        Settings {
-            seed_ratio_limit: ratio,
-            seed_time_limit_minutes: minutes,
-            ..Settings::default()
-        }
+    fn limits(ratio: f64, minutes: u32) -> SeedLimits {
+        SeedLimits { ratio, minutes }
     }
 
     #[test]
@@ -232,23 +234,23 @@ mod tests {
         ledger.record(&row("seeding", 1500), 60_000);
         let seeding = row("seeding", 1500);
 
-        assert_eq!(ledger.limit_reached(&seeding, &limits(0.0, 0)), None);
-        assert_eq!(ledger.limit_reached(&seeding, &limits(2.0, 5)), None);
+        assert_eq!(ledger.limit_reached(&seeding, limits(0.0, 0)), None);
+        assert_eq!(ledger.limit_reached(&seeding, limits(2.0, 5)), None);
         assert_eq!(
-            ledger.limit_reached(&seeding, &limits(1.5, 0)).as_deref(),
+            ledger.limit_reached(&seeding, limits(1.5, 0)).as_deref(),
             Some("Reached a ratio of 1.5")
         );
         assert_eq!(
-            ledger.limit_reached(&seeding, &limits(0.0, 1)).as_deref(),
+            ledger.limit_reached(&seeding, limits(0.0, 1)).as_deref(),
             Some("Seeded for 1 minute")
         );
         assert_eq!(span(45), "45 minutes");
         assert_eq!(span(120), "2 hours");
         assert_eq!(span(90), "1.5 hours");
-        assert_eq!(ledger.limit_reached(&row("complete", 1500), &limits(1.5, 0)), None);
+        assert_eq!(ledger.limit_reached(&row("complete", 1500), limits(1.5, 0)), None);
 
         ledger.mark_done("abc");
-        assert_eq!(ledger.limit_reached(&seeding, &limits(1.5, 1)), None);
+        assert_eq!(ledger.limit_reached(&seeding, limits(1.5, 1)), None);
     }
 
     /// Resumed by hand it is left alone, until a limit is raised past it.
@@ -260,15 +262,15 @@ mod tests {
         let seeding = row("seeding", 1500);
 
         for same in [limits(1.5, 0), limits(0.0, 1), limits(3.0, 1), limits(0.0, 0)] {
-            ledger.rearm(&seeding, &same);
+            ledger.rearm(&seeding, same);
             assert!(ledger.records["abc"].done);
         }
 
-        ledger.rearm(&seeding, &limits(2.0, 0));
+        ledger.rearm(&seeding, limits(2.0, 0));
         assert!(!ledger.records["abc"].done);
-        assert_eq!(ledger.limit_reached(&seeding, &limits(2.0, 0)), None);
+        assert_eq!(ledger.limit_reached(&seeding, limits(2.0, 0)), None);
         ledger.record(&row("seeding", 2000), 900);
-        assert!(ledger.limit_reached(&row("seeding", 2000), &limits(2.0, 0)).is_some());
+        assert!(ledger.limit_reached(&row("seeding", 2000), limits(2.0, 0)).is_some());
     }
 
     #[test]

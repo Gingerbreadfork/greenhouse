@@ -14,6 +14,7 @@ use crate::activity::{self, ActivityLog};
 use crate::background;
 use crate::engine::{self, SessionSummary, TorrentDetail, TorrentRow};
 use crate::feeds::{self, FeedStatus, FeedsState};
+use crate::labels;
 use crate::seeding::SeedLedger;
 use crate::stream::StreamServer;
 use crate::supervisor::{Holds, MoveJournal};
@@ -31,6 +32,8 @@ pub struct AppState {
     /// Metadata lookups in flight, by staged token. Locked after `staged`.
     pub resolving: Mutex<HashMap<String, Resolving>>,
     pub seeding: Mutex<SeedLedger>,
+    /// Which label each torrent carries. Locked after `settings`.
+    pub labels: Mutex<labels::Assigned>,
     pub feeds: Mutex<FeedsState>,
     /// Torrents the queue paused, so ones you paused yourself are left alone.
     pub queue_paused: Mutex<Holds>,
@@ -234,13 +237,25 @@ pub fn quit(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+/// Checks settings before they are saved and puts their labels in order.
+fn tidy_settings(next: &mut Settings) -> CmdResult<()> {
+    feeds::validate(&next.feeds)?;
+    labels::tidy(&mut next.labels)?;
+    for feed in &mut next.feeds {
+        if !next.labels.iter().any(|label| label.id == feed.label) {
+            feed.label.clear();
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn save_settings(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-    next: Settings,
+    mut next: Settings,
 ) -> CmdResult<Settings> {
-    feeds::validate(&next.feeds)?;
+    tidy_settings(&mut next)?;
     let wanted = next.start_on_login;
     if wanted != state.settings.read().start_on_login {
         // In a Flatpak this waits for the desktop to answer.
@@ -251,6 +266,13 @@ pub async fn save_settings(
     }
     let tray = (app.clone(), next.close_to_background);
     let _ = app.run_on_main_thread(move || background::sync_tray(&tray.0, tray.1));
+    store_settings(&state, next)
+}
+
+/// Saves settings and puts them to use, apart from the tray and the login
+/// entry, which need the app. A label that is gone is taken off its torrents.
+pub fn store_settings(state: &AppState, mut next: Settings) -> CmdResult<Settings> {
+    tidy_settings(&mut next)?;
     state
         .session()
         .ratelimits
@@ -264,8 +286,20 @@ pub async fn save_settings(
     let mut kept = state.feeds.lock();
     let mut current = state.settings.write();
     kept.start_over(&current.feeds, &next.feeds, &state.paths.feeds_file());
+    state.labels.lock().keep_only(&next.labels);
     *current = next.clone();
     Ok(next)
+}
+
+/// Gives torrents a label, or with no label takes theirs away. Their files
+/// stay where they are.
+#[tauri::command(async)]
+pub fn set_label(
+    state: tauri::State<'_, AppState>,
+    info_hashes: Vec<String>,
+    label: Option<String>,
+) -> CmdResult<usize> {
+    labels::assign(&state, &info_hashes, label.as_deref())
 }
 
 #[tauri::command(async)]
@@ -285,6 +319,12 @@ pub fn rows_with_totals(state: &AppState) -> Vec<TorrentRow> {
         .collect();
     rows.extend(away);
     state.seeding.lock().overlay(&mut rows);
+    {
+        let assigned = state.labels.lock();
+        for row in &mut rows {
+            row.label = assigned.get(&row.info_hash).cloned();
+        }
+    }
     let short_of_space = state.disk_paused.lock();
     let waiting_its_turn = state.queue_paused.lock();
     for row in &mut rows {
@@ -347,6 +387,7 @@ pub async fn torrent_action(
             state.disk_paused.lock().remove(&info_hash);
             if action == "delete" {
                 state.seeding.lock().forget(&info_hash);
+                state.labels.lock().set(&info_hash, None);
                 let _ = tokio::fs::remove_file(state.paths.source_file(&info_hash)).await;
             }
         }
@@ -923,12 +964,14 @@ fn staged_from_text(value: &str) -> CmdResult<Staged> {
 }
 
 /// Queues a magnet link or torrent URL with the saved defaults. It is added
-/// in the background once its metadata arrives.
+/// in the background once its metadata arrives. No folder means the label's,
+/// or the usual one.
 pub fn queue_with_defaults<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     source: String,
     name: Option<String>,
     download_dir: Option<String>,
+    label: Option<String>,
     origin: Option<String>,
     feed_item: Option<(String, String)>,
 ) -> CmdResult<()> {
@@ -941,12 +984,13 @@ pub fn queue_with_defaults<R: tauri::Runtime>(
         let settings = state.settings.read();
         CommitRequest {
             token: token.clone(),
-            download_dir: download_dir.unwrap_or_else(|| settings.download_dir.clone()),
+            download_dir: download_dir.unwrap_or_default(),
             start_paused: settings.start_paused,
             use_auto_packs: settings.auto_apply_trackers,
             pack_ids: Vec::new(),
             extra_trackers: Vec::new(),
             selected_files: None,
+            label,
         }
     };
     entry.queued = Some(Queued {
@@ -1337,12 +1381,17 @@ fn display_name(staged: &Staged) -> String {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CommitRequest {
     pub token: String,
+    /// Empty means the label's folder, or the usual one.
     pub download_dir: String,
     pub start_paused: bool,
     pub use_auto_packs: bool,
     pub pack_ids: Vec<String>,
     pub extra_trackers: Vec<String>,
     pub selected_files: Option<Vec<usize>>,
+    /// The id of the label to add it with, or empty for none. Left out, the
+    /// trackers it came with decide.
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1437,12 +1486,13 @@ pub async fn add_file_with_defaults(
         let settings = state.settings.read();
         CommitRequest {
             token: String::new(),
-            download_dir: settings.download_dir.clone(),
+            download_dir: String::new(),
             start_paused: settings.start_paused,
             use_auto_packs: settings.auto_apply_trackers,
             pack_ids: Vec::new(),
             extra_trackers: Vec::new(),
             selected_files: default_selection(&staged),
+            label: None,
         }
     };
     commit_resolved(state, &staged, &request).await
@@ -1483,13 +1533,16 @@ async fn commit_resolved(
         return Err("Every file in it is a type you skip by default, so nothing was added.".into());
     }
 
-    let (chosen, incomplete_dir) = {
+    let (chosen, incomplete_dir, label) = {
         let settings = state.settings.read();
-        let chosen = match request.download_dir.trim() {
-            "" => settings.download_dir.clone(),
-            dir => dir.to_string(),
+        let label = labels::for_new(&settings.labels, request.label.as_deref(), &staged.trackers);
+        let chosen = match (request.download_dir.trim(), label) {
+            ("", Some(label)) if !label.download_dir.is_empty() => label.download_dir.clone(),
+            ("", _) => settings.download_dir.clone(),
+            (dir, _) => dir.to_string(),
         };
-        (chosen, settings.incomplete_dir.trim().to_string())
+        let label = label.map(|label| label.id.clone());
+        (chosen, settings.incomplete_dir.trim().to_string(), label)
     };
     // The engine's own default is the folder it was started with, which is
     // not the current setting if that has changed since.
@@ -1544,10 +1597,11 @@ async fn commit_resolved(
     };
 
     let info_hash = handle.info_hash().as_string();
-    // A hold left behind by a removed torrent is not this one's.
+    // A hold or label left behind by a removed torrent is not this one's.
     if !already {
         state.queue_paused.lock().remove(&info_hash);
         state.disk_paused.lock().remove(&info_hash);
+        state.labels.lock().set(&info_hash, label.as_deref());
     }
     if let Some(bytes) = bytes.as_ref().filter(|_| !already) {
         let path = state.paths.source_file(&info_hash);
@@ -2267,12 +2321,14 @@ mod tests {
             "use_auto_packs": true,
             "pack_ids": ["starter"],
             "extra_trackers": ["udp://tracker.example:1337/announce"],
-            "selected_files": [0, 2]
+            "selected_files": [0, 2],
+            "label": "label-films"
         });
         let parsed: CommitRequest = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.token, "abc");
         assert!(parsed.use_auto_packs);
         assert_eq!(parsed.selected_files, Some(vec![0, 2]));
+        assert_eq!(parsed.label.as_deref(), Some("label-films"));
     }
 
     #[test]
@@ -2284,10 +2340,28 @@ mod tests {
             "use_auto_packs": false,
             "pack_ids": [],
             "extra_trackers": [],
-            "selected_files": null
+            "selected_files": null,
+            "label": null
         });
         let parsed: CommitRequest = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.selected_files, None);
+        assert_eq!(parsed.label, None);
+    }
+
+    /// An add queued before labels existed is still read at the next launch.
+    #[test]
+    fn a_commit_request_saved_without_a_label_still_loads() {
+        let json = serde_json::json!({
+            "token": "abc",
+            "download_dir": "/films",
+            "start_paused": false,
+            "use_auto_packs": true,
+            "pack_ids": [],
+            "extra_trackers": [],
+            "selected_files": null
+        });
+        let parsed: CommitRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.label, None);
     }
 
     use std::time::Duration;
@@ -2334,6 +2408,7 @@ mod tests {
         };
         std::fs::create_dir_all(paths.data_dir.join("sources")).unwrap();
         let pending_moves = settings::PendingMoves::load(paths.pending_moves_file());
+        let assigned = labels::Assigned::load(paths.labels_file());
 
         let app = tauri::test::mock_app();
         let running = engine::Running::new(
@@ -2354,6 +2429,7 @@ mod tests {
             staged: Mutex::new(HashMap::new()),
             resolving: Mutex::new(HashMap::new()),
             seeding: Mutex::new(SeedLedger::default()),
+            labels: Mutex::new(assigned),
             feeds: Mutex::new(FeedsState::default()),
             queue_paused: Mutex::new(Holds::load(root.join("queue-paused.json"))),
             disk_paused: Mutex::new(Holds::load(root.join("disk-paused.json"))),
@@ -2515,6 +2591,7 @@ mod tests {
             pack_ids: vec![],
             extra_trackers: vec![],
             selected_files: None,
+            label: None,
         }
     }
 
@@ -4325,5 +4402,239 @@ mod tests {
             resolve_output_folder("/other", "/dl", &single),
             Some("/other".to_string())
         );
+    }
+
+    fn label(id: &str, name: &str) -> labels::Label {
+        labels::Label { id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    fn root_of(state: &AppState) -> PathBuf {
+        PathBuf::from(state.settings.read().download_dir.clone())
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    /// A new torrent gets the label that lists a tracker it came with, and
+    /// that label's folder, unless a label was chosen for it.
+    #[test]
+    fn a_new_torrent_takes_the_label_of_a_tracker_it_came_with() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("label-auto", false).await;
+            let state = app.state::<AppState>();
+            let root = root_of(&state);
+            let films = root.join("films");
+            let tracker = "udp://Tracker.Films.example:6969/announce";
+            {
+                let mut settings = state.settings.write();
+                settings.start_paused = true;
+                settings.labels = vec![
+                    labels::Label {
+                        download_dir: films.to_string_lossy().into_owned(),
+                        tracker_hosts: vec!["tracker.films.example".into()],
+                        ..label("films", "Films")
+                    },
+                    label("other", "Other"),
+                ];
+                // A pack's trackers are not ones the torrent came with.
+                settings.packs = vec![settings::TrackerPack {
+                    id: "pack".into(),
+                    enabled: true,
+                    trackers: vec!["http://tracker.films.example/announce".into()],
+                    ..Default::default()
+                }];
+            }
+            let source = root.join("source");
+            let matched = make_torrent(&source, "Matched", b"first", &[tracker]).await;
+            let plain = make_torrent(&source, "Plain", b"second", &[]).await;
+            add_file_with_defaults(&state, "one".into(), matched).await.unwrap();
+            add_file_with_defaults(&state, "two".into(), plain).await.unwrap();
+
+            for (name, asked) in [("Chosen", "other"), ("Refused", "")] {
+                let bytes = make_torrent(&source, name, name.as_bytes(), &[tracker]).await;
+                let staged = resolve(&state.session(), &staged_file(bytes.to_vec()), &[]).await.unwrap();
+                let request = CommitRequest { label: Some(asked.into()), ..commit_request("t") };
+                commit_resolved(&state, &staged, &request).await.unwrap();
+            }
+
+            let rows = rows_with_totals(&state);
+            let row = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(row("Matched").label.as_deref(), Some("films"));
+            assert_eq!(row("Matched").tracker_hosts, ["tracker.films.example"]);
+            assert_eq!(Path::new(&row("Matched").output_folder), films.join("Matched"));
+
+            assert_eq!(row("Plain").label, None);
+            assert_eq!(row("Plain").tracker_hosts, ["tracker.films.example"]);
+            assert!(Path::new(&row("Plain").output_folder).starts_with(root.join("downloads")));
+
+            assert_eq!(row("Chosen").label.as_deref(), Some("other"));
+            assert!(Path::new(&row("Chosen").output_folder).starts_with(root.join("downloads")));
+            assert_eq!(row("Refused").label, None);
+        });
+    }
+
+    /// A label given by hand is kept on disk, goes when the label is deleted
+    /// and is forgotten with its torrent.
+    #[test]
+    fn a_label_stays_with_its_torrent_until_either_is_deleted() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("label-set", false).await;
+            let state = app.state::<AppState>();
+            let root = root_of(&state);
+            std::fs::create_dir_all(&state.paths.config_dir).unwrap();
+            {
+                let mut settings = state.settings.write();
+                settings.start_paused = true;
+                settings.labels = vec![label("films", "Films"), label("linux", "Linux")];
+                settings.feeds = vec![feeds::Feed { label: "films".into(), ..Default::default() }];
+            }
+            let one = make_torrent(&root.join("one"), "One", b"first", &[]).await;
+            let two = make_torrent(&root.join("two"), "Two", b"second", &[]).await;
+            let one = add_file_with_defaults(&state, "one".into(), one).await.unwrap().id.unwrap();
+            add_file_with_defaults(&state, "two".into(), two).await.unwrap();
+            let rows = rows_with_totals(&state);
+            let hashes: Vec<String> = rows.iter().map(|r| r.info_hash.clone()).collect();
+            let folders: Vec<String> = rows.iter().map(|r| r.output_folder.clone()).collect();
+            let carried = || -> Vec<Option<String>> {
+                let rows = rows_with_totals(&state);
+                hashes
+                    .iter()
+                    .map(|hash| rows.iter().find(|r| &r.info_hash == hash)?.label.clone())
+                    .collect()
+            };
+            let on_disk = |hash: &String| {
+                labels::Assigned::load(state.paths.labels_file()).get(hash).cloned()
+            };
+
+            let gone = set_label(app.state(), hashes.clone(), Some("deleted".into()));
+            assert_eq!(gone.unwrap_err(), "That label no longer exists.");
+            assert_eq!(carried(), [None, None]);
+
+            assert_eq!(set_label(app.state(), hashes.clone(), Some("films".into())), Ok(2));
+            set_label(app.state(), vec![hashes[1].to_uppercase()], Some("linux".into())).unwrap();
+            let both = [Some("films".to_string()), Some("linux".to_string())];
+            assert_eq!(carried(), both);
+            assert_eq!([on_disk(&hashes[0]), on_disk(&hashes[1])], both);
+            let after: Vec<String> =
+                rows_with_totals(&state).iter().map(|r| r.output_folder.clone()).collect();
+            assert_eq!(after, folders, "giving a label moved the files");
+
+            set_label(app.state(), vec![hashes[1].clone()], None).unwrap();
+            assert_eq!(on_disk(&hashes[1]), None);
+
+            // Deleting the label clears it from its torrent and from the feed.
+            let mut next = state.settings.read().clone();
+            next.labels.retain(|l| l.id != "films");
+            let saved = store_settings(&state, next).unwrap();
+            assert_eq!(saved.feeds[0].label, "");
+            assert_eq!(carried(), [None, None]);
+            assert_eq!(on_disk(&hashes[0]), None);
+
+            set_label(app.state(), vec![hashes[0].clone()], Some("linux".into())).unwrap();
+            torrent_action(app.state(), one, "delete".into()).await.unwrap();
+            assert_eq!(on_disk(&hashes[0]), None);
+        });
+    }
+
+    #[test]
+    fn settings_with_two_labels_of_one_name_are_not_saved() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("label-names", false).await;
+            let state = app.state::<AppState>();
+            std::fs::create_dir_all(&state.paths.config_dir).unwrap();
+
+            let mut next = state.settings.read().clone();
+            next.labels = vec![label("a", " Films "), label("b", "films")];
+            let refused = store_settings(&state, next.clone()).unwrap_err();
+            assert_eq!(refused, "There is already a label called films.");
+            assert!(state.settings.read().labels.is_empty());
+
+            next.labels[1].name = "Music".into();
+            let saved = store_settings(&state, next).unwrap();
+            assert_eq!(saved.labels[0].name, "Films");
+            assert_eq!(settings::load(&state.paths.settings_file()).0.labels.len(), 2);
+        });
+    }
+
+    /// A label's own limits decide when its torrents stop seeding, and a
+    /// label that never stops keeps seeding past the general limit.
+    #[test]
+    fn seeding_stops_at_the_limit_of_the_label() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("label-limits", false).await;
+            let state = app.state::<AppState>();
+            let root = root_of(&state);
+            {
+                let mut settings = state.settings.write();
+                settings.seed_ratio_limit = 1.0;
+                settings.labels = vec![
+                    labels::Label { seed_ratio_limit: Some(0.0), ..label("keep", "Keep") },
+                    labels::Label { seed_ratio_limit: Some(3.0), ..label("long", "Long") },
+                ];
+            }
+            for name in ["Plain", "Kept", "Longer"] {
+                let torrent = make_torrent(&root.join(name), name, name.as_bytes(), &[]).await;
+                add_file_with_defaults(&state, name.into(), torrent).await.unwrap();
+            }
+            // Each has to be running before it can be paused.
+            for _ in 0..100 {
+                if engine::collect_rows(&state.session()).iter().all(|r| r.state == "downloading") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // As if each had finished and uploaded twice its size.
+            let mut rows = engine::collect_rows(&state.session());
+            for row in &mut rows {
+                row.state = "seeding".into();
+                row.finished = true;
+                row.progress_bytes = 1000;
+                row.uploaded_bytes = 2000;
+                state.seeding.lock().record(row, 0);
+            }
+            let hash = |name: &str| rows.iter().find(|r| r.name == name).unwrap().info_hash.clone();
+            labels::assign(&state, &[hash("Kept")], Some("keep")).unwrap();
+            labels::assign(&state, &[hash("Longer")], Some("long")).unwrap();
+
+            let mut supervisor = crate::supervisor::Supervisor::default();
+            supervisor.enforce_seed_limits(app.handle(), &state, &rows).await;
+
+            let stopped = |name: &str| {
+                let now = engine::collect_rows(&state.session());
+                now.iter().find(|r| r.name == name).unwrap().stopped
+            };
+            assert!(stopped("Plain"));
+            assert!(!stopped("Kept"));
+            assert!(!stopped("Longer"));
+            let log = state.activity.lock().list();
+            assert_eq!(log.iter().filter(|e| e.kind == "stopped").count(), 1);
+
+            // The label's limit is reached in its turn.
+            for row in rows.iter_mut().filter(|r| r.name == "Longer") {
+                row.uploaded_bytes = 3000;
+                state.seeding.lock().record(row, 0);
+            }
+            supervisor.enforce_seed_limits(app.handle(), &state, &rows).await;
+            assert!(stopped("Longer"));
+            assert!(!stopped("Kept"));
+        });
+    }
+
+    /// An add queued for a feed asks for the feed's label, and names no
+    /// folder so that the label's is used.
+    #[test]
+    fn a_feed_adds_under_its_label() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("label-feed", false).await;
+            let state = app.state::<AppState>();
+            let magnet = format!("magnet:?xt=urn:btih:{:0>40}{QUIET_TRACKER}", "1");
+            let label = Some("films".to_string());
+            queue_with_defaults(app.handle(), magnet, None, None, label, None, None).unwrap();
+
+            let pending = pending_adds(&state);
+            let queued = state.staged.lock()[&pending[0].token].queued.clone().unwrap();
+            assert_eq!(queued.request.label.as_deref(), Some("films"));
+            assert_eq!(queued.request.download_dir, "");
+        });
     }
 }

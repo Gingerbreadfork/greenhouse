@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import Throughput from './Throughput.svelte';
   import { store, type Filter } from '../store.svelte';
+  import { NO_LABEL } from '../labels';
 
   let { onshortcuts }: { onshortcuts: () => void } = $props();
 
@@ -14,34 +15,198 @@
     { key: 'issues', label: 'Needs attention', icon: 'alert' }
   ];
 
+  /** Tracker hosts listed before the rest are asked for. */
+  const HOSTS_SHOWN = 5;
+
+  type Group = 'labels' | 'trackers';
+  const folded = $derived(store.settings?.sidebar_folded ?? []);
+  let allHosts = $state(false);
+
+  let scroller = $state<HTMLElement | null>(null);
+  /** There are filters below the ones in view. */
+  let moreBelow = $state(false);
+
+  function measure() {
+    const el = scroller;
+    if (el) moreBelow = el.scrollHeight - el.clientHeight - el.scrollTop > 2;
+  }
+
+  // Follows the window and the lists inside as either changes height.
+  $effect(() => {
+    const el = scroller;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const resized = new ResizeObserver(measure);
+    resized.observe(el);
+    if (el.firstElementChild) resized.observe(el.firstElementChild);
+    return () => resized.disconnect();
+  });
+
+  const hosts = $derived.by(() => {
+    const all = store.trackerHosts;
+    if (allHosts || all.length <= HOSTS_SHOWN) return all;
+    // The host being filtered by is listed even when it is not among the first.
+    const first = all.slice(0, HOSTS_SHOWN);
+    const picked = all.find((h) => h.host === store.trackerFilter);
+    return picked && !first.includes(picked) ? [...first, picked] : first;
+  });
+
   function go(filter: Filter) {
     store.filter = filter;
     store.view = 'torrents';
   }
+
+  /** Filters by a label, or stops when it is the one already filtered by. */
+  function byLabel(id: string) {
+    store.labelFilter = store.view === 'torrents' && store.labelFilter === id ? null : id;
+    store.view = 'torrents';
+  }
+
+  function byTracker(host: string) {
+    store.trackerFilter = store.view === 'torrents' && store.trackerFilter === host ? null : host;
+    store.view = 'torrents';
+  }
+
+  function fold(group: Group) {
+    const next = folded.includes(group) ? folded.filter((g) => g !== group) : [...folded, group];
+    store.patchSettings({ sidebar_folded: next });
+  }
 </script>
 
+{#snippet heading(group: Group, title: string, filtering: boolean)}
+  <button class="fold" aria-expanded={!folded.includes(group)} onclick={() => fold(group)}>
+    <span class={['chev', { open: !folded.includes(group) }]}>
+      <Icon name="chevronRight" size={11} stroke={2.2} />
+    </span>
+    <span class="label">{title}</span>
+    {#if filtering && folded.includes(group)}
+      <span class="dot" title="Filtering the list"></span>
+    {/if}
+  </button>
+{/snippet}
+
 <nav class="side">
-  <ul class="filters">
-    {#each filters as f (f.key)}
-      {@const count = store.counts[f.key]}
-      <li>
-        <button
-          class="item"
-          class:on={store.view === 'torrents' && store.filter === f.key}
-          class:muted={count === 0}
-          onclick={() => go(f.key)}
-        >
-          <Icon name={f.icon} size={15} />
-          <span class="label">{f.label}</span>
-          {#if count > 0}<span class="count num">{count}</span>{/if}
+  <div class="scroll" bind:this={scroller} onscroll={measure}>
+    <div class="inner">
+      <ul class="filters">
+        {#each filters as f (f.key)}
+          {@const count = store.counts[f.key]}
+          <li>
+            <button
+              class="item"
+              class:on={store.view === 'torrents' && store.filter === f.key}
+              class:muted={count === 0}
+              onclick={() => go(f.key)}
+            >
+              <Icon name={f.icon} size={15} />
+              <span class="label">{f.label}</span>
+              {#if count > 0}<span class="count num">{count}</span>{/if}
+            </button>
+          </li>
+        {/each}
+      </ul>
+
+      <section class="group" aria-label="Labels">
+        <div class="group-head">
+          {@render heading('labels', 'Labels', store.labelFilter !== null)}
+          <button
+            class={['manage', { on: store.view === 'labels' }]}
+            title="Manage labels"
+            aria-label="Manage labels"
+            onclick={() => (store.view = 'labels')}
+          >
+            <Icon name="sliders" size={13} />
+          </button>
+        </div>
+        {#if !folded.includes('labels')}
+          <ul class="filters sub">
+            {#each store.labels as label (label.id)}
+              {@const count = store.labelCounts.get(label.id) ?? 0}
+              {@const on = store.view === 'torrents' && store.labelFilter === label.id}
+              <li>
+                <button
+                  class={['item', { on, muted: count === 0 }]}
+                  aria-pressed={on}
+                  title={label.name}
+                  onclick={() => byLabel(label.id)}
+                >
+                  <Icon name="tag" size={14} />
+                  <span class="label">{label.name}</span>
+                  {#if count > 0}<span class="count num">{count}</span>{/if}
+                </button>
+              </li>
+            {/each}
+            {#if store.labels.length > 0}
+              {@const count = store.labelCounts.get(NO_LABEL) ?? 0}
+              {@const on = store.view === 'torrents' && store.labelFilter === NO_LABEL}
+              <li>
+                <button
+                  class={['item', { on, muted: count === 0 }]}
+                  aria-pressed={on}
+                  onclick={() => byLabel(NO_LABEL)}
+                >
+                  <span class="blank"></span>
+                  <span class="label">No label</span>
+                  {#if count > 0}<span class="count num">{count}</span>{/if}
+                </button>
+              </li>
+            {:else}
+              <li>
+                <button class="item muted" onclick={() => (store.view = 'labels')}>
+                  <Icon name="plus" size={14} />
+                  <span class="label">Make a label</span>
+                </button>
+              </li>
+            {/if}
+          </ul>
+        {/if}
+      </section>
+
+      {#if store.trackerHosts.length > 0}
+        <section class="group" aria-label="Trackers">
+          <div class="group-head">
+            {@render heading('trackers', 'Trackers', store.trackerFilter !== null)}
+          </div>
+          {#if !folded.includes('trackers')}
+            <ul class="filters sub">
+              {#each hosts as h (h.host)}
+                {@const on = store.view === 'torrents' && store.trackerFilter === h.host}
+                <li>
+                  <button
+                    class={['item', { on, muted: h.count === 0 }]}
+                    aria-pressed={on}
+                    title={h.host}
+                    onclick={() => byTracker(h.host)}
+                  >
+                    <span class="label host">{h.host}</span>
+                    {#if h.count > 0}<span class="count num">{h.count}</span>{/if}
+                  </button>
+                </li>
+              {/each}
+              {#if store.trackerHosts.length > HOSTS_SHOWN}
+                <li>
+                  <button class="more" onclick={() => (allHosts = !allHosts)}>
+                    {allHosts ? 'Show fewer' : `Show all ${store.trackerHosts.length}`}
+                  </button>
+                </li>
+              {/if}
+            </ul>
+          {/if}
+        </section>
+      {/if}
+    </div>
+    <!-- Tab reaches every filter, so this is for the pointer alone. -->
+    <div class="below" aria-hidden="true">
+      {#if moreBelow}
+        <button tabindex={-1} onclick={() => scroller?.scrollBy({ top: 150, behavior: 'smooth' })}>
+          <Icon name="chevronDown" size={12} stroke={2.2} />
         </button>
-      </li>
-    {/each}
-  </ul>
+      {/if}
+    </div>
+  </div>
 
   <div class="divide"></div>
 
-  <ul class="filters">
+  <ul class="filters views">
     <li>
       <button
         class="item"
@@ -138,6 +303,40 @@
     border-right: 1px solid var(--line-soft);
   }
 
+  /* The filters give way when the window is short. The views below stay put. */
+  .scroll {
+    flex: 0 1 auto;
+    min-height: 96px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+  }
+
+  .scroll::-webkit-scrollbar { display: none; }
+
+  /* Stays at the foot of the filters, over the rows that run on below. */
+  .below {
+    position: sticky;
+    bottom: 0;
+    height: 0;
+  }
+
+  .below button {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    display: grid;
+    place-items: end center;
+    height: 34px;
+    padding: 0 0 3px;
+    border: 0;
+    background: linear-gradient(to bottom, transparent, var(--ground-sunk) 70%);
+    color: var(--ink-faint);
+  }
+
+  .below button:hover { color: var(--ink); }
+
   .filters {
     list-style: none;
     margin: 0;
@@ -146,6 +345,73 @@
     flex-direction: column;
     gap: 1px;
   }
+
+  .filters.views { flex: none; }
+  .filters.sub { padding-top: 1px; }
+
+  .group-head {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 6px 8px 0;
+  }
+
+  .fold {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 6px 0 5px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-faint);
+    font-size: 11px;
+    font-weight: 600;
+    text-align: left;
+  }
+
+  .fold:hover { color: var(--ink-dim); }
+
+  .chev {
+    display: grid;
+    place-items: center;
+    transition: transform var(--fast) var(--ease);
+  }
+
+  .chev.open { transform: rotate(90deg); }
+
+  .manage {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink-faint);
+  }
+
+  .manage:hover { background: var(--surface); color: var(--ink); }
+  .manage.on { background: var(--surface-hi); color: var(--accent); }
+
+  .sub .item { height: 26px; font-size: 12px; }
+  .blank { width: 14px; flex: none; }
+  .host { padding-left: 2px; }
+
+  .more {
+    height: 24px;
+    padding: 0 11px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-faint);
+    font-size: 11.5px;
+  }
+
+  .more:hover { color: var(--ink); }
 
   .item {
     width: 100%;
@@ -202,6 +468,7 @@
   }
 
   .divide {
+    flex: none;
     height: 1px;
     margin: 8px 16px;
     background: var(--line-soft);

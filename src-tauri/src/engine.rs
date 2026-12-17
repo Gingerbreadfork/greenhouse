@@ -302,6 +302,12 @@ pub struct TorrentRow {
     /// Stopped by the queue until one of the running ones makes room.
     #[serde(default)]
     pub queued: bool,
+    /// The id of the label it carries.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The hosts its trackers are on, sorted, each once.
+    #[serde(default)]
+    pub tracker_hosts: Vec<String>,
     /// Bytes downloaded and verified since it last started.
     #[serde(skip)]
     pub downloaded_now: u64,
@@ -338,6 +344,17 @@ fn ui_state(stats: &TorrentStats) -> &'static str {
             }
         }
     }
+}
+
+/// The hosts a torrent's trackers are on, sorted, each once.
+fn tracker_hosts(trackers: &std::collections::HashSet<url::Url>) -> Vec<String> {
+    let mut hosts: Vec<String> = trackers
+        .iter()
+        .filter_map(|tracker| crate::torrentsrc::tracker_host(tracker.host_str()?))
+        .collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts
 }
 
 pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
@@ -400,6 +417,8 @@ pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
                     },
                     waiting_for_space: false,
                     queued: false,
+                    label: None,
+                    tracker_hosts: tracker_hosts(&handle.shared().trackers),
                     downloaded_now: live
                         .map(|l| l.snapshot.downloaded_and_checked_bytes)
                         .unwrap_or_default(),
@@ -600,6 +619,24 @@ fn peer_stats_value(api: &Api, id: usize) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_hosts_are_listed_once_each_in_order() {
+        let trackers = [
+            "udp://tracker.example.org:6969/announce",
+            "http://Tracker.Example.org:80/announce",
+            "https://alpha.example/announce",
+            "udp://[2001:db8::1]:6969/announce",
+        ]
+        .iter()
+        .map(|t| url::Url::parse(t).unwrap())
+        .collect();
+        assert_eq!(
+            tracker_hosts(&trackers),
+            ["2001:db8::1", "alpha.example", "tracker.example.org"]
+        );
+        assert!(tracker_hosts(&Default::default()).is_empty());
+    }
 
     #[test]
     fn a_bitfield_is_written_as_whole_bytes_of_hex() {

@@ -35,6 +35,9 @@ pub struct Feed {
     pub episode_filter: bool,
     /// Where this feed's torrents are saved. Empty means the usual folder.
     pub download_dir: String,
+    /// The id of the label its torrents are added with. Empty means none is
+    /// asked for.
+    pub label: String,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -414,6 +417,10 @@ fn download_dir(feed: &Feed) -> Option<String> {
     (!dir.is_empty()).then(|| dir.to_string())
 }
 
+fn label(feed: &Feed) -> Option<String> {
+    (!feed.label.is_empty()).then(|| feed.label.clone())
+}
+
 /// Fetches a feed and queues whatever is new and wanted.
 pub async fn check<R: Runtime>(app: &tauri::AppHandle<R>, feed: &Feed) -> FeedStatus {
     let state = app.state::<AppState>();
@@ -451,8 +458,8 @@ pub async fn check<R: Runtime>(app: &tauri::AppHandle<R>, feed: &Feed) -> FeedSt
     for item in to_add {
         let origin = Some(format!("Added from the feed {}", feed.name));
         let from = Some((feed.id.clone(), item.guid.clone()));
-        let dir = download_dir(feed);
-        if queue_with_defaults(app, item.link, Some(item.title), dir, origin, from).is_err() {
+        let (dir, label) = (download_dir(feed), label(feed));
+        if queue_with_defaults(app, item.link, Some(item.title), dir, label, origin, from).is_err() {
             release_item(&state, &feed.id, &item.guid);
         }
     }
@@ -477,7 +484,8 @@ pub fn add_item<R: Runtime>(
     };
     let origin = Some(format!("Picked from the feed {}", feed.name));
     let from = Some((feed.id.clone(), guid.to_string()));
-    queue_with_defaults(app, item.link, Some(item.title), download_dir(feed), origin, from)
+    let (dir, label) = (download_dir(feed), label(feed));
+    queue_with_defaults(app, item.link, Some(item.title), dir, label, origin, from)
         .inspect_err(|_| release_item(&state, &feed.id, guid))
 }
 

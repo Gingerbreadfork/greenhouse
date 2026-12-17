@@ -144,6 +144,26 @@ pub fn merge_trackers(lists: &[&[String]]) -> Vec<String> {
     out
 }
 
+/// The host a tracker address names, in lower case, whatever its scheme,
+/// port or path. A host on its own comes back the same way.
+pub fn tracker_host(address: &str) -> Option<String> {
+    let address = address.trim();
+    let rest = match address.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => rest,
+        _ => address,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        // An IPv6 address written without brackets has no port to drop.
+        None if authority.matches(':').count() > 1 => authority,
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
 /// The trackers a torrent file announces to, in order, without repeats.
 pub fn announced(torrent: &[u8]) -> Vec<String> {
     let Ok(meta) = librqbit::torrent_from_bytes(torrent) else {
@@ -271,6 +291,27 @@ mod tests {
         );
         assert_eq!(m.name.as_deref(), Some("Big Buck Bunny"));
         assert_eq!(m.trackers, vec!["udp://tracker.example:1337/announce"]);
+    }
+
+    #[test]
+    fn a_tracker_host_ignores_scheme_port_path_and_case() {
+        for written in [
+            "udp://Tracker.Example.org:6969/announce",
+            "https://tracker.example.org/announce?passkey=abc",
+            "http://user@TRACKER.example.org:80",
+            "tracker.example.org",
+            " tracker.example.org:1337 ",
+            "tracker.example.org./announce",
+            "tracker.example.org/announce?from=http://elsewhere.example",
+        ] {
+            assert_eq!(tracker_host(written).as_deref(), Some("tracker.example.org"), "{written}");
+        }
+        assert_eq!(tracker_host("udp://[2001:DB8::1]:6969/announce").as_deref(), Some("2001:db8::1"));
+        assert_eq!(tracker_host("2001:db8::1").as_deref(), Some("2001:db8::1"));
+        assert_eq!(tracker_host("udp://tracker.example.net:1/a"), tracker_host("tracker.example.net"));
+        assert_ne!(tracker_host("example.org"), tracker_host("tracker.example.org"));
+        assert_eq!(tracker_host(""), None);
+        assert_eq!(tracker_host("udp://:6969/announce"), None);
     }
 
     #[test]

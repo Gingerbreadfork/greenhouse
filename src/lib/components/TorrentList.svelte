@@ -24,6 +24,7 @@
   const sorts: { key: SortKey; label: string }[] = [
     { key: 'added', label: 'Date added' },
     { key: 'name', label: 'Name' },
+    { key: 'label', label: 'Label' },
     { key: 'progress', label: 'Progress' },
     { key: 'size', label: 'Size' },
     { key: 'down', label: 'Download speed' },
@@ -37,9 +38,15 @@
 
   const sortLabel = $derived(sorts.find((s) => s.key === store.sortKey)?.label ?? 'Date added');
   const count = $derived(store.selectedTorrents.length);
-  /** Adds still waiting for metadata belong with the downloads. */
+  const labelShown = $derived(
+    store.labelFilter === null
+      ? null
+      : (store.labels.find((l) => l.id === store.labelFilter)?.name ?? 'No label')
+  );
+  const narrowed = $derived(store.labelFilter !== null || store.trackerFilter !== null);
+  /** Adds still waiting for metadata belong with the downloads, and have no label yet. */
   const pending = $derived(
-    store.filter === 'all' || store.filter === 'downloading' ? store.pending : []
+    !narrowed && (store.filter === 'all' || store.filter === 'downloading') ? store.pending : []
   );
 
   const headings: Record<string, string> = {
@@ -161,6 +168,30 @@
   <header>
     <h1>{headings[store.filter]}</h1>
     <span class="tally num">{store.visible.length}</span>
+    {#if labelShown !== null}
+      <button
+        class="narrow"
+        title="Stop filtering by this label"
+        aria-label="Stop filtering by the label {labelShown}"
+        onclick={() => (store.labelFilter = null)}
+      >
+        <Icon name="tag" size={12} />
+        <span>{labelShown}</span>
+        <Icon name="close" size={11} stroke={2} />
+      </button>
+    {/if}
+    {#if store.trackerFilter !== null}
+      <button
+        class="narrow"
+        title="Stop filtering by this tracker"
+        aria-label="Stop filtering by the tracker {store.trackerFilter}"
+        onclick={() => (store.trackerFilter = null)}
+      >
+        <Icon name="link" size={12} />
+        <span>{store.trackerFilter}</span>
+        <Icon name="close" size={11} stroke={2} />
+      </button>
+    {/if}
     <div class="grow"></div>
     <div class="sorter" role="presentation" onkeydown={onSortKey}>
       <button
@@ -239,7 +270,7 @@
         {:else}
           <h2>No torrents here</h2>
           <p>Nothing matches this view right now.</p>
-          <button class="ghost" onclick={() => (store.filter = 'all')}>
+          <button class="ghost" onclick={() => store.clearFilters()}>
             Show all downloads
           </button>
         {/if}
@@ -251,6 +282,7 @@
       {#each store.visible as torrent, index (torrent.id)}
         <TorrentRow
           {torrent}
+          label={store.labelOf(torrent)?.name}
           selected={store.isSelected(torrent.id)}
           isCursor={store.cursorShown ? store.cursor === torrent.id : index === 0}
           bulkMode={count > 1}
@@ -320,9 +352,33 @@
     background: var(--surface);
   }
 
+  .narrow {
+    flex: 0 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 7px;
+    border: 1px solid var(--line);
+    border-radius: 99px;
+    background: transparent;
+    color: var(--ink-dim);
+    font-size: 11.5px;
+  }
+
+  .narrow span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .narrow:hover { color: var(--ink); border-color: var(--ink-faint); }
+
   .grow { flex: 1; }
 
-  .sorter { position: relative; }
+  .sorter { position: relative; flex: none; }
 
   .sort {
     display: flex;

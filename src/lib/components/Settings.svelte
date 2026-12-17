@@ -296,10 +296,12 @@
         <span class="unit">at once</span>
       </div>
     </div>
-    <div class="field">
+    <div class="field wrap">
       <div class="field-text">
         <span class="label">Stop seeding at ratio</span>
-        <span class="hint">Pauses a torrent once it has uploaded this many times its size.</span>
+        <span class="hint">
+          Pauses a torrent once it has uploaded this many times its size. A label can set its own.
+        </span>
       </div>
       <div class="rate">
         <input

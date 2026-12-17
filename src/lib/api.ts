@@ -31,6 +31,8 @@ export const api = {
   refreshBlocklist: () => invoke<BlocklistStatus>('refresh_blocklist'),
   quit: () => invoke<void>('quit'),
   saveSettings: (next: Settings) => invoke<Settings>('save_settings', { next }),
+  setLabel: (infoHashes: string[], label: string | null) =>
+    invoke<number>('set_label', { infoHashes, label }),
   listTorrents: () => invoke<TorrentRow[]>('list_torrents'),
   sessionStats: () => invoke<SessionSummary>('session_stats'),
   torrentDetail: (id: number) => invoke<TorrentDetail>('torrent_detail', { id }),
@@ -63,6 +65,8 @@ export const api = {
     pack_ids: string[];
     extra_trackers: string[];
     selected_files: number[] | null;
+    /** A label id, empty for none, or null to go by the trackers it came with. */
+    label: string | null;
   }) => invoke<CommitResult>('commit_staged', { request }),
 
   parseTrackers: (blob: string) => invoke<string[]>('parse_trackers', { blob }),

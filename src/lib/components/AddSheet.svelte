@@ -7,6 +7,7 @@
   import { api } from '../api';
   import { store } from '../store.svelte';
   import { parseTrackerBlob, uniqueTrackers } from '../trackers';
+  import { labelForTrackers, trackerHostKey } from '../labels';
   import { bytes, fileKind, shortHash } from '../format';
   import type { CommitResult, StagedInfo } from '../types';
 
@@ -30,7 +31,42 @@
   let adding = $state(false);
   let failed = $state<string | null>(null);
 
-  let downloadDir = $state(store.settings?.download_dir ?? '');
+  /** The label that lists a tracker this torrent came with, as the engine would pick it. */
+  const matched = $derived(labelForTrackers(settings.labels, info.trackers));
+  let labelId = $state(
+    untrack(() => labelForTrackers(store.settings?.labels ?? [], staged.trackers)?.id ?? '')
+  );
+  const label = $derived(settings.labels.find((l) => l.id === labelId) ?? null);
+  /** The picker and the folder follow the trackers until they are changed by hand. */
+  let labelTouched = $state(false);
+  let dirTouched = $state(false);
+  let downloadDir = $state(untrack(() => folderOf(labelId)));
+
+  /** Where a label saves to, which is the usual folder unless it has its own. */
+  function folderOf(id: string): string {
+    const all = store.settings?.labels ?? [];
+    return all.find((l) => l.id === id)?.download_dir || (store.settings?.download_dir ?? '');
+  }
+
+  function pickLabel(id: string, byHand = true) {
+    labelId = id;
+    if (byHand) labelTouched = true;
+    if (dirTouched) return;
+    downloadDir = folderOf(id);
+    measureSpace();
+  }
+
+  function useLabelFolder() {
+    dirTouched = false;
+    pickLabel(labelId);
+  }
+
+  /** The tracker host that picked the label, while the choice is still that one. */
+  const matchedHost = $derived.by(() => {
+    if (labelTouched || !matched || matched.id !== labelId) return null;
+    const own = new Set(info.trackers.map(trackerHostKey));
+    return matched.tracker_hosts.find((host) => own.has(host)) ?? null;
+  });
   let startPaused = $state(store.settings?.start_paused ?? false);
   let useAuto = $state(store.settings?.auto_apply_trackers ?? true);
   let extraPackIds = $state<string[]>([]);
@@ -95,6 +131,8 @@
       .then((next) => {
         resolved = next;
         if (!touchedFiles) excluded = new Set(next.skipped);
+        // A torrent URL names its trackers only once it has been read.
+        if (!labelTouched) pickLabel(labelForTrackers(settings.labels, next.trackers)?.id ?? '', false);
       })
       .catch((e) => {
         failed = String(e);
@@ -140,6 +178,7 @@
     });
     if (typeof picked === 'string') {
       downloadDir = picked;
+      dirTouched = true;
       measureSpace();
     }
   }
@@ -155,7 +194,9 @@
         use_auto_packs: useAuto,
         pack_ids: extraPackIds,
         extra_trackers: parseTrackerBlob(extraText),
-        selected_files: info.files.length > 1 ? included.map((f) => f.index) : null
+        selected_files: info.files.length > 1 ? included.map((f) => f.index) : null,
+        // Left alone with nothing matched, the trackers decide once they are known.
+        label: labelTouched || labelId ? labelId : null
       });
       ondone(result);
     } catch (e) {
@@ -195,11 +236,37 @@
     </div>
   </div>
 
+  {#if settings.labels.length > 0}
+    <section class="block">
+      <h3>Label</h3>
+      <select
+        class="picker"
+        aria-label="Label"
+        value={labelId}
+        onchange={(e) => pickLabel(e.currentTarget.value)}
+      >
+        <option value="">No label</option>
+        {#each settings.labels as l (l.id)}
+          <option value={l.id}>{l.name}</option>
+        {/each}
+      </select>
+      {#if matchedHost}
+        <p class="room">Picked because it comes with a tracker on {matchedHost}.</p>
+      {:else if label?.download_dir && downloadDir !== label.download_dir}
+        <p class="room">
+          {label.name} usually saves to {label.download_dir}.
+          <button class="link" onclick={useLabelFolder}>Save there</button>
+        </p>
+      {/if}
+    </section>
+  {/if}
+
   <section class="block">
     <h3>Save to</h3>
     <div class="path">
       <input
         bind:value={downloadDir}
+        oninput={() => (dirTouched = true)}
         onchange={measureSpace}
         spellcheck="false"
         aria-label="Download folder"
@@ -458,6 +525,20 @@
 
   .mini:hover { color: var(--ink); }
 
+  .picker {
+    min-width: 220px;
+    max-width: 100%;
+    height: 30px;
+    padding: 0 8px;
+    border: 1px solid var(--line-soft);
+    border-radius: var(--r-md);
+    background: var(--ground);
+    color: var(--ink);
+    font-size: 12.5px;
+  }
+
+  .picker:focus { outline: none; border-color: var(--accent); }
+
   .packs {
     display: flex;
     flex-direction: column;
@@ -515,6 +596,8 @@
   .skipnote span { flex: 1; }
 
   .skipnote .link { color: inherit; font-weight: 600; white-space: nowrap; }
+
+  .room .link { font-size: inherit; }
 
   .files-head { margin-bottom: 9px; }
 

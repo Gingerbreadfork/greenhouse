@@ -43,7 +43,8 @@
       must_match: '',
       must_not_match: '',
       episode_filter: false,
-      download_dir: ''
+      download_dir: '',
+      label: ''
     };
     if (await writeFeeds([...feeds, feed])) openEditor(feed);
   }
@@ -85,6 +86,16 @@
       title: "Choose where this feed's torrents are saved"
     });
     if (typeof picked === 'string' && draft) draft.download_dir = picked;
+  }
+
+  const labelOf = (feed: Feed) => store.labels.find((l) => l.id === feed.label) ?? null;
+
+  /** Where a feed with no folder of its own saves to. */
+  function usualFolder(feed: Feed): string {
+    const label = labelOf(feed);
+    return label?.download_dir
+      ? `The folder of the label ${label.name}, ${label.download_dir}`
+      : 'The usual download folder';
   }
 
   async function check(id: string) {
@@ -239,6 +250,10 @@
               <span class="dot">·</span>
               one copy per episode
             {/if}
+            {#if labelOf(feed)}
+              <span class="dot">·</span>
+              labelled {labelOf(feed)?.name}
+            {/if}
           {:else}
             No address yet
           {/if}
@@ -293,9 +308,20 @@
               label="One copy of each episode"
               hint="Reads the season and episode from titles like S01E02, 1x02 or Show - 02, and skips later releases of the same one"
             />
+            {#if store.labels.length > 0}
+              <label>
+                <span>Label</span>
+                <select bind:value={draft.label}>
+                  <option value="">Go by the trackers</option>
+                  {#each store.labels as l (l.id)}
+                    <option value={l.id}>{l.name}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
             <div class="folder">
               <span>Save to</span>
-              <span class="path">{draft.download_dir || 'The usual download folder'}</span>
+              <span class="path">{draft.download_dir || usualFolder(draft)}</span>
               {#if draft.download_dir}
                 <button class="btn ghost" onclick={() => draft && (draft.download_dir = '')}>
                   Use the usual
@@ -623,7 +649,8 @@
     color: var(--ink-dim);
   }
 
-  .edit label input {
+  .edit label input,
+  .edit label select {
     flex: 1;
     min-width: 0;
     height: 28px;
@@ -635,7 +662,10 @@
     user-select: text;
   }
 
-  .edit label input:focus { outline: none; border-color: var(--accent); }
+  .edit label input:focus,
+  .edit label select:focus { outline: none; border-color: var(--accent); }
+
+  .edit label select { color: var(--ink); }
 
   .path {
     flex: 1;

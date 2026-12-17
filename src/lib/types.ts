@@ -37,6 +37,10 @@ export interface TorrentRow {
   queued: boolean;
   /** Marked private in its metainfo, so only its own trackers announce it. */
   private: boolean;
+  /** The id of the label it carries. */
+  label: string | null;
+  /** The hosts its trackers are on, sorted, each once. */
+  tracker_hosts: string[];
 }
 
 export interface SessionSummary {
@@ -110,6 +114,19 @@ export interface TrackerPack {
   trackers: string[];
 }
 
+export interface Label {
+  id: string;
+  name: string;
+  /** Where torrents added with this label are saved. Empty means the usual folder. */
+  download_dir: string;
+  /** Ratio to stop seeding at. Null follows the general limit, 0 is never. */
+  seed_ratio_limit: number | null;
+  /** Minutes to seed for. Null follows the general limit, 0 is never. */
+  seed_time_limit_minutes: number | null;
+  /** A new torrent with a tracker on one of these hosts gets this label. */
+  tracker_hosts: string[];
+}
+
 /** What a tracker said when asked whether it is there. */
 export interface TrackerHealth {
   url: string;
@@ -155,6 +172,9 @@ export interface Settings {
   install_updates: boolean;
   player_command: string;
   packs: TrackerPack[];
+  labels: Label[];
+  /** Groups in the sidebar that are folded away. */
+  sidebar_folded: ('labels' | 'trackers')[];
   feeds: Feed[];
   feed_interval_minutes: number;
 }
@@ -205,6 +225,8 @@ export interface Feed {
   episode_filter: boolean;
   /** Empty means the usual download folder. */
   download_dir: string;
+  /** The id of the label its torrents are added with. Empty means none. */
+  label: string;
 }
 
 export interface FeedItem {

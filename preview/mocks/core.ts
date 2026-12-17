@@ -77,9 +77,19 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         { name: 'wg0', up: true },
         { name: 'wlan0', up: false }
       ] as T;
-    case 'save_settings':
+    case 'save_settings': {
       state.settings = args?.next;
+      // A label that is gone is taken off its torrents, as the engine does.
+      const kept = new Set(state.settings.labels.map((label) => label.id));
+      live = live.map((t) => (t.label && !kept.has(t.label) ? { ...t, label: null } : t));
       return state.settings as T;
+    }
+    case 'set_label': {
+      const hashes: string[] = args?.infoHashes ?? [];
+      const label: string | null = args?.label ?? null;
+      live = live.map((t) => (hashes.includes(t.info_hash) ? { ...t, label } : t));
+      return hashes.length as T;
+    }
     case 'list_torrents':
       return live as T;
     case 'session_stats':
@@ -105,7 +115,10 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         info_hash: '8c4adbf9ebe66f1d804fb6a4fb9b74966c3ab609',
         name: 'ubuntu-24.04.1-desktop-amd64.iso',
         total_bytes: 5.8 * 1024 ** 3,
-        trackers: ['udp://tracker.opentrackr.org:1337/announce'],
+        trackers: [
+          'https://torrent.ubuntu.com/announce',
+          'udp://tracker.opentrackr.org:1337/announce'
+        ],
         files: detail.files,
         skipped: [],
         resolved: true,

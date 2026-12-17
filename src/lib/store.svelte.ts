@@ -1,9 +1,11 @@
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api';
+import { NO_LABEL, trackerHostKey } from './labels';
 import { checkForUpdate, relaunch, type UpdateHandle } from './updates';
 import type {
   ActivityEntry,
   CommitResult,
+  Label,
   PendingAdd,
   SessionSummary,
   Settings,
@@ -13,13 +15,22 @@ import type {
 export type View =
   | 'torrents'
   | 'trackers'
+  | 'labels'
   | 'feeds'
   | 'activity'
   | 'stats'
   | 'settings'
   | 'about';
 export type Filter = 'all' | 'downloading' | 'seeding' | 'paused' | 'finished' | 'issues';
-export type SortKey = 'added' | 'name' | 'progress' | 'size' | 'down' | 'up' | 'ratio';
+export type SortKey =
+  | 'added'
+  | 'name'
+  | 'label'
+  | 'progress'
+  | 'size'
+  | 'down'
+  | 'up'
+  | 'ratio';
 
 export interface Toast {
   id: number;
@@ -92,6 +103,10 @@ class Store {
 
   view = $state<View>('torrents');
   private shownFilter = $state<Filter>('all');
+  /** A label id, NO_LABEL for torrents without one, or null for any. */
+  private shownLabel = $state<string | null>(null);
+  /** A tracker host, or null for any. */
+  private shownTracker = $state<string | null>(null);
   private search = $state('');
   sortKey = $state<SortKey>('added');
   sortDir = $state<'asc' | 'desc'>('asc');
@@ -135,11 +150,60 @@ class Store {
     return c;
   });
 
+  labels = $derived<Label[]>(this.settings?.labels ?? []);
+  private labelsById = $derived(new Map(this.labels.map((label) => [label.id, label])));
+  /** The label a torrent carries, while that label exists. */
+  labelOf = (t: TorrentRow): Label | null =>
+    (t.label && this.labelsById.get(t.label)) || null;
+
+  /** How many torrents carry each label, by id, and NO_LABEL for the rest. */
+  labelCounts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const t of this.torrents) {
+      const key = this.labelOf(t)?.id ?? NO_LABEL;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  });
+
+  /** The hosts of the trackers in the packs, which most torrents end up with. */
+  private packHosts = $derived(
+    new Set((this.settings?.packs ?? []).flatMap((pack) => pack.trackers.map(trackerHostKey)))
+  );
+
+  /**
+   * Every tracker host in the list with how many torrents are on it. The
+   * hosts torrents came with are first, the busiest leading, then the ones
+   * from the packs.
+   */
+  trackerHosts = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const t of this.torrents) {
+      for (const host of t.tracker_hosts) counts.set(host, (counts.get(host) ?? 0) + 1);
+    }
+    // The one being filtered by stays listed after its last torrent goes.
+    const shown = this.shownTracker;
+    if (shown !== null && !counts.has(shown)) counts.set(shown, 0);
+    const packs = this.packHosts;
+    return [...counts]
+      .map(([host, count]) => ({ host, count, fromPack: packs.has(host) }))
+      .sort(
+        (a, b) =>
+          Number(a.fromPack) - Number(b.fromPack) ||
+          b.count - a.count ||
+          a.host.localeCompare(b.host)
+      );
+  });
+
   visible = $derived.by(() => {
     const q = this.query.trim().toLowerCase();
     const isSearch = q.length > 0 && !looksLikeSource(q);
     const filter = this.filter;
+    const label = this.labelFilter;
+    const tracker = this.trackerFilter;
     let list = this.torrents.filter((t) => inFilter(t, filter));
+    if (label !== null) list = list.filter((t) => (this.labelOf(t)?.id ?? NO_LABEL) === label);
+    if (tracker !== null) list = list.filter((t) => t.tracker_hosts.includes(tracker));
     if (isSearch) list = list.filter((t) => t.name.toLowerCase().includes(q));
 
     const dir = this.sortDir === 'asc' ? 1 : -1;
@@ -148,6 +212,14 @@ class Store {
       switch (key) {
         case 'name':
           return a.name.localeCompare(b.name, undefined, { numeric: true }) * dir;
+        case 'label': {
+          const [la, lb] = [this.labelOf(a)?.name, this.labelOf(b)?.name];
+          // Torrents without a label come last, whichever way the rest run.
+          if (la === undefined || lb === undefined) {
+            return la === lb ? a.id - b.id : la === undefined ? 1 : -1;
+          }
+          return la.localeCompare(lb, undefined, { numeric: true }) * dir || a.id - b.id;
+        }
         case 'progress':
           return (a.progress - b.progress) * dir;
         case 'size':
@@ -179,6 +251,64 @@ class Store {
     if (next === this.shownFilter) return;
     this.shownFilter = next;
     this.keepSelectionIn(this.visible);
+  }
+
+  /** A label that has been deleted no longer filters anything. */
+  get labelFilter() {
+    const label = this.shownLabel;
+    return label === null || label === NO_LABEL || this.labelsById.has(label) ? label : null;
+  }
+
+  set labelFilter(next: string | null) {
+    if (next === this.shownLabel) return;
+    this.shownLabel = next;
+    this.keepSelectionIn(this.visible);
+  }
+
+  get trackerFilter() {
+    return this.shownTracker;
+  }
+
+  set trackerFilter(next: string | null) {
+    if (next === this.shownTracker) return;
+    this.shownTracker = next;
+    this.keepSelectionIn(this.visible);
+  }
+
+  /** Back to every torrent, with any search left as it is. */
+  clearFilters() {
+    this.filter = 'all';
+    this.labelFilter = null;
+    this.trackerFilter = null;
+  }
+
+  /** Gives torrents a label, or with null takes theirs away. False when it could not. */
+  async setLabel(torrents: TorrentRow[], labelId: string | null): Promise<boolean> {
+    const changing = torrents.filter((t) => (this.labelOf(t)?.id ?? null) !== labelId);
+    if (changing.length === 0) return true;
+    const label = labelId === null ? null : (this.labelsById.get(labelId) ?? null);
+    const subject = changing.length === 1 ? changing[0].name : `${changing.length} torrents`;
+    try {
+      await api.setLabel(
+        changing.map((t) => t.info_hash),
+        labelId
+      );
+      await this.refresh();
+      if (label) {
+        const many = changing.length > 1;
+        this.toast(
+          `${subject} labelled ${label.name}`,
+          'good',
+          label.download_dir ? `${many ? 'Their' : 'Its'} files stay where they are.` : undefined
+        );
+      } else {
+        this.toast(`Label removed from ${subject}`, 'good');
+      }
+      return true;
+    } catch (e) {
+      this.toast('Could not change the label', 'bad', String(e));
+      return false;
+    }
   }
 
   get query() {

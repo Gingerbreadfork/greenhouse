@@ -8,6 +8,7 @@
   import TorrentList from './lib/components/TorrentList.svelte';
   import Inspector from './lib/components/Inspector.svelte';
   import TrackerPacks from './lib/components/TrackerPacks.svelte';
+  import Labels from './lib/components/Labels.svelte';
   import Settings from './lib/components/Settings.svelte';
   import StatsView from './lib/components/StatsView.svelte';
   import AboutView from './lib/components/AboutView.svelte';
@@ -96,9 +97,11 @@
   async function addWithDefaults(info: StagedInfo) {
     const settings = store.settings!;
     try {
+      // No folder and no label leaves both to the engine, which goes by the
+      // trackers the torrent came with.
       const result = await api.commitStaged({
         token: info.token,
-        download_dir: settings.download_dir,
+        download_dir: '',
         start_paused: settings.start_paused,
         use_auto_packs: settings.auto_apply_trackers,
         pack_ids: [],
@@ -106,7 +109,8 @@
         selected_files:
           info.files.length > 1
             ? info.files.filter((f) => !info.skipped.includes(f.index)).map((f) => f.index)
-            : null
+            : null,
+        label: null
       });
       store.announceAdd(result);
     } catch (e) {
@@ -353,6 +357,23 @@
       });
     }
 
+    const carried = (id: string | null) =>
+      chosen.every((t) => (store.labelOf(t)?.id ?? null) === id);
+    const labels: (MenuItem | 'separator')[] = [
+      { label: 'No label', checked: carried(null), run: () => store.setLabel(chosen, null) },
+      ...store.labels.map((l) => ({
+        label: l.name,
+        checked: carried(l.id),
+        run: () => store.setLabel(chosen, l.id)
+      })),
+      'separator',
+      {
+        label: store.labels.length > 0 ? 'Manage labels…' : 'Make a label…',
+        icon: 'sliders',
+        run: () => (store.view = 'labels')
+      }
+    ];
+
     menu = {
       x: event.clientX,
       y: event.clientY,
@@ -363,6 +384,7 @@
           icon: 'link',
           run: () => (many ? (bulkTrackers = chosen) : openTrackers(first.id))
         },
+        { label: subject ? `Label ${subject}` : 'Label', icon: 'tag', items: labels },
         {
           label: 'Copy magnet link',
           icon: 'magnet',
@@ -478,6 +500,8 @@
       {/if}
     {:else if store.view === 'trackers'}
       {#if store.settings}<TrackerPacks />{/if}
+    {:else if store.view === 'labels'}
+      {#if store.settings}<Labels />{/if}
     {:else if store.view === 'feeds'}
       {#if store.settings}<Feeds />{/if}
     {:else if store.view === 'activity'}

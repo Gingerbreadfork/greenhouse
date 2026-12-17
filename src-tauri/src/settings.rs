@@ -1,5 +1,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+
+use crate::seeding::SeedLimits;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -88,6 +90,9 @@ pub struct Settings {
     /// Program that plays media files. Empty means find one.
     pub player_command: String,
     pub packs: Vec<TrackerPack>,
+    pub labels: Vec<crate::labels::Label>,
+    /// Groups in the sidebar that are folded away: "labels" or "trackers".
+    pub sidebar_folded: Vec<String>,
     pub feeds: Vec<crate::feeds::Feed>,
     /// How often feeds are checked.
     pub feed_interval_minutes: u32,
@@ -129,6 +134,8 @@ impl Default for Settings {
             install_updates: false,
             player_command: String::new(),
             packs: vec![starter_pack()],
+            labels: Vec::new(),
+            sidebar_folded: Vec::new(),
             feeds: Vec::new(),
             feed_interval_minutes: 30,
         }
@@ -258,6 +265,11 @@ impl Paths {
     /// Running upload and seeding-time totals for each torrent.
     pub fn seeding_file(&self) -> PathBuf {
         self.data_dir.join("seeding.json")
+    }
+
+    /// Which label each torrent carries.
+    pub fn labels_file(&self) -> PathBuf {
+        self.data_dir.join("labels.json")
     }
 
     /// The downloaded copy of the peer blocklist the engine reads at launch.
@@ -415,8 +427,11 @@ pub fn load(path: &Path) -> (Settings, Option<String>) {
     let Ok(bytes) = std::fs::read(path) else {
         return (Settings::default(), None);
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(settings) => (settings, None),
+    match serde_json::from_slice::<Settings>(&bytes) {
+        Ok(mut settings) => {
+            crate::labels::repair(&mut settings.labels);
+            (settings, None)
+        }
         Err(e) => {
             let kept = path.with_extension("bad.json");
             let note = match std::fs::copy(path, &kept) {
@@ -495,6 +510,23 @@ impl Settings {
 
     pub fn trackers_in_packs(&self, ids: &[String]) -> Vec<String> {
         trackers_of(self.packs.iter().filter(|p| ids.contains(&p.id)))
+    }
+
+    pub fn label(&self, id: &str) -> Option<&crate::labels::Label> {
+        self.labels.iter().find(|label| label.id == id)
+    }
+
+    /// When a torrent stops seeding. A limit its label sets wins over the
+    /// general one, and the label can set either without the other.
+    pub fn seed_limits(&self, label: Option<&crate::labels::Label>) -> SeedLimits {
+        SeedLimits {
+            ratio: label
+                .and_then(|l| l.seed_ratio_limit)
+                .unwrap_or(self.seed_ratio_limit),
+            minutes: label
+                .and_then(|l| l.seed_time_limit_minutes)
+                .unwrap_or(self.seed_time_limit_minutes),
+        }
     }
 }
 
@@ -618,6 +650,52 @@ mod tests {
 
         assert!(load(&dir.join("missing.json")).1.is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn settings_saved_before_labels_existed_still_load() {
+        let dir = std::env::temp_dir().join(format!("gh-settings-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let old = r#"{ "download_dir": "/films", "feeds": [{ "id": "f", "name": "Shows" }] }"#;
+        std::fs::write(&file, old).unwrap();
+
+        let (read, note) = load(&file);
+        assert_eq!(note, None);
+        assert!(read.labels.is_empty());
+        assert!(read.sidebar_folded.is_empty());
+        assert_eq!(read.feeds[0].label, "");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_label_limit_wins_over_the_general_one() {
+        use crate::labels::Label;
+        let settings = Settings {
+            seed_ratio_limit: 2.0,
+            seed_time_limit_minutes: 600,
+            ..Default::default()
+        };
+        let general = SeedLimits { ratio: 2.0, minutes: 600 };
+        assert_eq!(settings.seed_limits(None), general);
+        assert_eq!(settings.seed_limits(Some(&Label::default())), general);
+
+        // Either limit can be set without the other.
+        let longer = Label { seed_time_limit_minutes: Some(10_080), ..Default::default() };
+        assert_eq!(settings.seed_limits(Some(&longer)), SeedLimits { ratio: 2.0, minutes: 10_080 });
+
+        // Zero is never, even though there is a general limit.
+        let forever = Label {
+            seed_ratio_limit: Some(0.0),
+            seed_time_limit_minutes: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(settings.seed_limits(Some(&forever)), SeedLimits { ratio: 0.0, minutes: 0 });
+
+        // A label can also bring a limit where there is none.
+        let strict = Label { seed_ratio_limit: Some(1.0), ..Default::default() };
+        let limits = Settings::default().seed_limits(Some(&strict));
+        assert_eq!(limits, SeedLimits { ratio: 1.0, minutes: 0 });
     }
 
     #[test]

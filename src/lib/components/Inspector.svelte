@@ -160,6 +160,11 @@
     }
   }
 
+  async function pickLabel(picker: HTMLSelectElement) {
+    const changed = await store.setLabel([torrent], picker.value || null);
+    if (!changed) picker.value = store.labelOf(torrent)?.id ?? '';
+  }
+
   function openFolder() {
     api.openFolder(torrent.id).catch((e) => store.toast('Could not open that folder', 'bad', String(e)));
   }
@@ -211,6 +216,25 @@
         <div><dt>Connected peers</dt><dd class="num">{torrent.peers_live} of {torrent.peers_seen} seen</dd></div>
         {#if torrent.private}
           <div><dt>Swarm</dt><dd>Private · its own trackers only</dd></div>
+        {/if}
+        {#if store.labels.length > 0}
+          <div>
+            <dt>Label</dt>
+            <dd>
+              <select
+                class="picker"
+                aria-label="Label"
+                title="Changing the label does not move the files"
+                value={store.labelOf(torrent)?.id ?? ''}
+                onchange={(e) => pickLabel(e.currentTarget)}
+              >
+                <option value="">No label</option>
+                {#each store.labels as label (label.id)}
+                  <option value={label.id}>{label.name}</option>
+                {/each}
+              </select>
+            </dd>
+          </div>
         {/if}
         {#if detail && detail.total_pieces > 0}
           <div><dt>Pieces</dt><dd class="num">{detail.total_pieces} × {bytes(detail.piece_size)}</dd></div>
@@ -472,6 +496,22 @@
 
   .flow { color: var(--flow); }
   .heat { color: var(--heat); }
+
+  .picker {
+    width: 100%;
+    height: 24px;
+    margin: 1px 0 -2px -4px;
+    padding: 0 2px;
+    border: 1px solid transparent;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--ink);
+    font-size: 12.5px;
+    font-weight: 550;
+  }
+
+  .picker:hover { border-color: var(--line); }
+  .picker:focus { outline: none; border-color: var(--accent); }
 
   .rows {
     display: flex;

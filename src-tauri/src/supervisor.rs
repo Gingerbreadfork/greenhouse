@@ -350,6 +350,7 @@ impl Supervisor {
             state.queue_paused.lock().retain(&live);
             state.disk_paused.lock().retain(&live);
             state.pending_moves.lock().retain(&live);
+            state.labels.lock().retain(&live);
             let kept: HashSet<String> = live.iter().map(|h| h.to_string()).collect();
             let sources = state.paths.sources_dir();
             tokio::task::spawn_blocking(move || prune_sources(&sources, &kept));
@@ -379,8 +380,9 @@ impl Supervisor {
         }
     }
 
-    /// Pauses seeding torrents that have reached the ratio or time limit.
-    async fn enforce_seed_limits<R: Runtime>(
+    /// Pauses seeding torrents that have reached the ratio or time limit,
+    /// which is their label's where it sets one.
+    pub(crate) async fn enforce_seed_limits<R: Runtime>(
         &mut self,
         app: &AppHandle<R>,
         state: &AppState,
@@ -388,12 +390,15 @@ impl Supervisor {
     ) {
         let due: Vec<(&TorrentRow, String)> = {
             let settings = state.settings.read();
+            let assigned = state.labels.lock();
             let mut ledger = state.seeding.lock();
-            for row in rows {
-                ledger.rearm(row, &settings);
-            }
             rows.iter()
-                .filter_map(|r| Some((r, ledger.limit_reached(r, &settings)?)))
+                .filter_map(|row| {
+                    let label = assigned.get(&row.info_hash).and_then(|id| settings.label(id));
+                    let limits = settings.seed_limits(label);
+                    ledger.rearm(row, limits);
+                    Some((row, ledger.limit_reached(row, limits)?))
+                })
                 .collect()
         };
         for (row, reason) in due {
@@ -835,6 +840,8 @@ mod tests {
             stopped: !matches!(state, "downloading" | "seeding" | "checking"),
             waiting_for_space: false,
             queued: false,
+            label: None,
+            tracker_hosts: Vec::new(),
             downloaded_now: 0,
         }
     }

@@ -3,6 +3,25 @@ import type { SessionSummary, Settings, TorrentRow } from '../src/lib/types';
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
 
+/** The hosts of the trackers in the packs below, which most torrents carry. */
+const OPEN = [
+  'exodus.desync.com',
+  'explodie.org',
+  'open.demonii.com',
+  'open.stealth.si',
+  'tracker.openbittorrent.com',
+  'tracker.opentrackr.org',
+  'tracker.tiny-vps.com',
+  'tracker.torrent.eu.org',
+  'tracker1.bt.moack.co.kr'
+];
+const IPV6 = [
+  'ipv6.tracker.example',
+  'tracker.birkenwald.de',
+  'tracker.dler.org',
+  'v6.tracker.example.net'
+];
+
 export const torrents: TorrentRow[] = [
   {
     id: 1,
@@ -29,7 +48,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: false,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-linux',
+    tracker_hosts: ['torrent.ubuntu.com', ...OPEN]
   },
   {
     id: 2,
@@ -56,7 +77,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: false,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-films',
+    tracker_hosts: ['tracker.blender.example', ...OPEN, ...IPV6]
   },
   {
     id: 3,
@@ -83,7 +106,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: false,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-linux',
+    tracker_hosts: ['bttracker.debian.org', ...OPEN]
   },
   {
     id: 4,
@@ -110,7 +135,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: false,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-films',
+    tracker_hosts: ['tracker.blender.example', ...OPEN.slice(0, 5)]
   },
   {
     id: 5,
@@ -137,7 +164,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: false,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: null,
+    tracker_hosts: OPEN
   },
   {
     id: 6,
@@ -164,7 +193,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: true,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-archive',
+    tracker_hosts: ['bt1.archive.org', 'bt2.archive.org']
   },
   {
     id: 7,
@@ -191,7 +222,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: false,
     stopped: false,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: null,
+    tracker_hosts: [...OPEN, ...IPV6]
   },
   {
     id: 8,
@@ -218,7 +251,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: true,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-archive',
+    tracker_hosts: ['bt1.archive.org', ...OPEN]
   },
   {
     id: 9,
@@ -245,7 +280,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: true,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-linux',
+    tracker_hosts: ['torrent.fedoraproject.org', ...OPEN]
   },
   {
     id: 10,
@@ -272,7 +309,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: true,
     waiting_for_space: true,
-    queued: false
+    queued: false,
+    label: null,
+    tracker_hosts: OPEN
   },
   {
     id: 11,
@@ -299,7 +338,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: false,
     waiting_for_space: false,
-    queued: false
+    queued: false,
+    label: 'label-films',
+    tracker_hosts: ['tracker.blender.example', ...OPEN]
   },
   {
     id: 12,
@@ -326,7 +367,9 @@ export const torrents: TorrentRow[] = [
     has_metadata: true,
     stopped: true,
     waiting_for_space: false,
-    queued: true
+    queued: true,
+    label: null,
+    tracker_hosts: OPEN
   }
 ];
 
@@ -384,6 +427,33 @@ export const settings: Settings = {
   install_updates: false,
   player_command: '',
   feed_interval_minutes: 30,
+  sidebar_folded: [],
+  labels: [
+    {
+      id: 'label-linux',
+      name: 'Linux ISOs',
+      download_dir: '/home/you/Downloads/ISOs',
+      seed_ratio_limit: null,
+      seed_time_limit_minutes: null,
+      tracker_hosts: ['torrent.ubuntu.com', 'bttracker.debian.org', 'torrent.fedoraproject.org']
+    },
+    {
+      id: 'label-films',
+      name: 'Open films',
+      download_dir: '/home/you/Media/Open movies',
+      seed_ratio_limit: 0,
+      seed_time_limit_minutes: null,
+      tracker_hosts: []
+    },
+    {
+      id: 'label-archive',
+      name: 'Archive',
+      download_dir: '',
+      seed_ratio_limit: 3,
+      seed_time_limit_minutes: 10080,
+      tracker_hosts: ['bt1.archive.org', 'bt2.archive.org']
+    }
+  ],
   feeds: [
     {
       id: 'feed-arch',
@@ -395,7 +465,8 @@ export const settings: Settings = {
       must_match: '',
       must_not_match: '',
       episode_filter: false,
-      download_dir: ''
+      download_dir: '',
+      label: 'label-linux'
     },
     {
       id: 'feed-films',
@@ -407,7 +478,8 @@ export const settings: Settings = {
       must_match: '',
       must_not_match: '\\b(ts|hdcam)\\b',
       episode_filter: true,
-      download_dir: '/home/you/Films'
+      download_dir: '/home/you/Films',
+      label: ''
     }
   ],
   packs: [

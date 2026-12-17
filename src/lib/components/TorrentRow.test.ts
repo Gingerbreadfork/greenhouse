@@ -4,9 +4,10 @@ import TorrentRow from './TorrentRow.svelte';
 import { torrents } from '../../../preview/fixtures';
 import type { TorrentRow as Row } from '../types';
 
-const show = (torrent: Row) =>
+const show = (torrent: Row, label: string | null = null) =>
   render(TorrentRow, {
     torrent,
+    label,
     selected: false,
     isCursor: false,
     bulkMode: false,
@@ -61,6 +62,16 @@ describe('TorrentRow', () => {
 
     const seed = show({ ...first('complete'), queued: true });
     expect(seed.container.textContent).toContain('seeds when a slot frees up');
+  });
+
+  it('names the label it carries, and nothing when it has none', () => {
+    const plain = show(first('seeding'));
+    expect(plain.container.querySelector('.tag')).toBeNull();
+    plain.unmount();
+
+    const { container } = show(first('seeding'), 'Open films');
+    expect(container.querySelector('.tag')?.textContent).toBe('Open films');
+    expect(screen.queryByTitle('Label: Open films')).not.toBeNull();
   });
 
   it('has nothing to press while its files are moved', () => {

@@ -68,6 +68,44 @@ decided then.
 
 ---
 
+## Labels
+
+A **label** is a name you give to torrents so you can find them and act on them
+together: *Films*, *Linux ISOs*, the site they came from. A torrent carries one
+label at a time.
+
+**Filter by label or by tracker.** Under the state filters, the sidebar lists
+your labels and the tracker hosts your torrents are on, each with a count. Pick
+one to narrow the list. It combines with the state filter and the search bar,
+so *Seeding*, *Linux ISOs* and one tracker host together show exactly that.
+Hosts that only come from your tracker packs are listed after the ones torrents
+arrived with, since packs end up on nearly everything. The list can be sorted
+by label too.
+
+**Its own folder.** Give a label a folder and torrents added with it are saved
+there. Pick the label in the add sheet and the destination follows, unless you
+have already chosen one by hand.
+
+**Its own seeding limits.** A label can stop seeding at its own ratio, after
+its own number of hours, or never, whatever the limits in Settings say. Either
+limit can be left to follow Settings.
+
+**Given by tracker.** List tracker hosts on a label and a new torrent that
+arrives with a tracker on one of them gets the label without being asked,
+whether it came through the add sheet, a feed or the watch folder. Only the
+host counts, not the scheme, the port or the path, and trackers attached from
+your packs do not count. A torrent URL names its trackers only once it has
+been fetched, so that one is decided when its details arrive. Private torrents
+are labelled like any other, since a label changes nothing about where a
+torrent is announced. A feed can also name the label for everything it adds.
+
+**Changing your mind.** Right-click one torrent or a whole selection to give it
+a label or take one away, or use the details panel. This never moves files: a
+torrent stays in the folder it was added to, whatever its new label says.
+Deleting a label clears it from its torrents and touches nothing else.
+
+---
+
 ## Adding torrents
 
 <img src="docs/screenshots/add-torrent.png" alt="The add torrent sheet, showing the tracker count and destination" width="100%">
@@ -88,11 +126,11 @@ with your defaults, then renamed so it is not picked up twice.
 
 **Feeds.** Follow an RSS or Atom feed and new releases are added as they are
 published, filtered by words a title must or must not contain, or by a regular
-expression, each feed into its own folder if you like. *One copy of each
-episode* reads the season and episode from titles such as `S01E02`, `1x02` or
-`Show - 02` and skips later releases of the same one from other groups. A
-feed's existing backlog is never downloaded on its own; add any listed item by
-hand.
+expression, each feed into its own folder and under its own label if you like.
+*One copy of each episode* reads the season and episode from titles such as
+`S01E02`, `1x02` or `Show - 02` and skips later releases of the same one from
+other groups. A feed's existing backlog is never downloaded on its own; add any
+listed item by hand.
 
 **Add without asking.** Turn on *Add new torrents without asking* in Settings
 and magnets and `.torrent` files are added straight away with your saved
@@ -107,7 +145,7 @@ them. An `.exe` buried in a torrent is not downloaded unless you ask for it.
 ## Everything else
 
 **Managing.** Select many torrents with <kbd>Shift</kbd> and <kbd>Ctrl</kbd>
-click, then pause, resume, add trackers to, or remove them together. Removing
+click, then pause, resume, label, add trackers to, or remove them together. Removing
 without deleting files can be undone straight from the notification.
 
 **Queue.** Download a few at a time and seed a few at a time; the rest wait
@@ -115,8 +153,8 @@ their turn and say so in the list. Torrents you paused yourself are never
 touched by the queue.
 
 **Seeding limits.** Stop seeding at a ratio, after a number of hours, or
-whichever comes first. Upload totals are kept across restarts, so the ratio
-you see is the real one.
+whichever comes first. A label can set limits of its own. Upload totals are
+kept across restarts, so the ratio you see is the real one.
 
 **Files.** Choose what to download before starting and change it later, with a
 filter for torrents that hold hundreds of files. Unfinished downloads can live
@@ -314,6 +352,7 @@ src-tauri/src/
   feeds.rs, watch.rs     feeds and the watch folder
   stream.rs              the local server players stream unfinished files from
   seeding.rs             seeding limits and upload totals
+  labels.rs              labels, and which torrent carries which
   activity.rs            the activity log
   background.rs          tray icon, running with the window closed, start at login
   activation.rs          raising the window with the desktop's activation token

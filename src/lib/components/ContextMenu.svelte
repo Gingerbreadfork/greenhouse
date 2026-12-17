@@ -7,7 +7,11 @@
     danger?: boolean;
     disabled?: boolean;
     hint?: string;
-    run: () => void;
+    /** Ticked, as the current one of several choices. */
+    checked?: boolean;
+    /** Choices that take the menu's place when this is picked. */
+    items?: (MenuItem | 'separator')[];
+    run?: () => void;
   }
 
   let {
@@ -21,9 +25,15 @@
   let measured = $state<{ left: number; top: number } | null>(null);
   const pos = $derived(measured ?? { left: x, top: y });
 
+  /** The item whose choices are showing in place of the menu. */
+  let within = $state.raw<MenuItem | null>(null);
+  const shown = $derived(within?.items ?? items);
+
   // Keep the menu inside the window, flipping rather than clipping.
   $effect(() => {
     const el = menu;
+    // Measured again when the choices shown change.
+    void shown;
     if (!el) return;
     const { width, height } = el.getBoundingClientRect();
     const pad = 8;
@@ -31,10 +41,19 @@
       left: Math.max(pad, Math.min(x, window.innerWidth - width - pad)),
       top: y + height + pad > window.innerHeight ? Math.max(pad, y - height) : y
     };
-    el.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus();
+    el.querySelector<HTMLButtonElement>('button:not([disabled]):not(.back)')?.focus();
   });
 
-  const actionable = $derived(items.filter((i): i is MenuItem => i !== 'separator'));
+  const actionable = $derived(shown.filter((i): i is MenuItem => i !== 'separator'));
+
+  function pick(item: MenuItem) {
+    if (item.items) {
+      within = item;
+      return;
+    }
+    item.run?.();
+    onclose();
+  }
 
   function onKey(event: KeyboardEvent) {
     const buttons = [
@@ -47,6 +66,15 @@
     } else if (event.key === 'ArrowUp') {
       event.preventDefault();
       buttons[(at - 1 + buttons.length) % buttons.length]?.focus();
+    } else if (event.key === 'ArrowRight') {
+      const opens = buttons[at]?.getAttribute('aria-haspopup') === 'menu';
+      if (opens) {
+        event.preventDefault();
+        buttons[at].click();
+      }
+    } else if (event.key === 'ArrowLeft' && within) {
+      event.preventDefault();
+      within = null;
     } else if (event.key === 'Escape') {
       event.preventDefault();
       onclose();
@@ -70,22 +98,35 @@
   style:left="{pos.left}px"
   style:top="{pos.top}px"
 >
-  {#each items as item, i (i)}
+  {#if within}
+    <button class="back" role="menuitem" onclick={() => (within = null)}>
+      <span class="turned"><Icon name="chevronRight" size={13} stroke={2} /></span>
+      <span class="label">{within.label}</span>
+    </button>
+    <div class="rule" role="separator"></div>
+  {/if}
+  {#each shown as item, i (i)}
     {#if item === 'separator'}
       <div class="rule" role="separator"></div>
     {:else}
       <button
-        role="menuitem"
+        role={item.checked === undefined ? 'menuitem' : 'menuitemradio'}
+        aria-checked={item.checked}
+        aria-haspopup={item.items ? 'menu' : undefined}
         class:danger={item.danger}
         disabled={item.disabled}
-        onclick={() => {
-          item.run();
-          onclose();
-        }}
+        onclick={() => pick(item)}
       >
-        {#if item.icon}<Icon name={item.icon} size={14} />{:else}<span class="spacer"></span>{/if}
+        {#if item.checked}
+          <Icon name="check" size={14} />
+        {:else if item.icon}
+          <Icon name={item.icon} size={14} />
+        {:else}
+          <span class="spacer"></span>
+        {/if}
         <span class="label">{item.label}</span>
         {#if item.hint}<kbd>{item.hint}</kbd>{/if}
+        {#if item.items}<Icon name="chevronRight" size={12} stroke={2} />{/if}
       </button>
     {/if}
   {/each}
@@ -105,6 +146,9 @@
     position: fixed;
     z-index: 401;
     min-width: 214px;
+    max-width: 320px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 5px;
     border-radius: var(--r-md);
     background: var(--raised);
@@ -143,8 +187,18 @@
     color: #fff;
   }
 
-  .spacer { width: 14px; }
-  .label { flex: 1; }
+  .spacer { width: 14px; flex: none; }
+
+  .label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .back { color: var(--ink-faint); font-weight: 550; }
+  .turned { display: grid; width: 14px; place-items: center; transform: rotate(180deg); }
 
   kbd {
     font: inherit;

@@ -7,6 +7,7 @@ mod fdlimit;
 mod feeds;
 mod flatpak;
 mod graphics;
+mod labels;
 mod seeding;
 mod supervisor;
 mod settings;
@@ -104,6 +105,7 @@ pub fn run() {
             let startup_warnings = std::mem::take(&mut engine.warnings);
             let engine = Arc::new(engine::EngineSlot::new(engine::Running::new(engine, applied)));
             let seeding = seeding::SeedLedger::load(&paths.seeding_file());
+            let assigned = labels::Assigned::load(paths.labels_file());
             let feeds = feeds::FeedsState::load(&paths.feeds_file());
             let activity = activity::ActivityLog::load(paths.activity_file());
             let stream = tauri::async_runtime::block_on(stream::start(engine.clone())).ok();
@@ -121,6 +123,7 @@ pub fn run() {
                 staged: Mutex::new(HashMap::new()),
                 resolving: Mutex::new(HashMap::new()),
                 seeding: Mutex::new(seeding),
+                labels: Mutex::new(assigned),
                 feeds: Mutex::new(feeds),
                 queue_paused: Mutex::new(queue_paused),
                 disk_paused: Mutex::new(disk_paused),
@@ -157,6 +160,7 @@ pub fn run() {
             commands::blocklist_status,
             commands::refresh_blocklist,
             commands::save_settings,
+            commands::set_label,
             commands::list_torrents,
             commands::session_stats,
             commands::torrent_detail,

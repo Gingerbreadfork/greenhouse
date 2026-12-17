@@ -5,6 +5,7 @@
 
   let {
     torrent,
+    label = null,
     selected,
     isCursor,
     bulkMode,
@@ -14,6 +15,8 @@
     ontrackers
   }: {
     torrent: TorrentRow;
+    /** The name of the label it carries. */
+    label?: string | null;
     selected: boolean;
     isCursor: boolean;
     bulkMode: boolean;
@@ -111,6 +114,7 @@
       <p class="name" title={torrent.name}>{torrent.name}</p>
       <p class="meta">
         <span class="word">{mark.word}</span>
+        {#if label}<span class="tag" title="Label: {label}">{label}</span>{/if}
         <span class="dim">{detail}</span>
         {#if torrent.private}
           <span class="dim">· private</span>
@@ -329,6 +333,18 @@
   .row.seeding .word { color: var(--heat); }
   .row.error .word { color: var(--alarm); }
   .row.waiting .word { color: var(--alarm); }
+
+  .tag {
+    flex: none;
+    max-width: 18ch;
+    padding: 0 6px;
+    border: 1px solid color-mix(in srgb, var(--ink-faint) 50%, transparent);
+    border-radius: 99px;
+    font-size: 10.5px;
+    color: var(--ink-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   .dim {
     color: var(--ink-faint);

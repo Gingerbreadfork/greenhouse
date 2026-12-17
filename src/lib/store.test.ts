@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import pkg from '../../package.json';
 import { api } from './api';
+import { NO_LABEL } from './labels';
 import { store, toggleAction } from './store.svelte';
 import { listeners } from '../../preview/mocks/core';
 import { restarts } from '../../preview/mocks/process';
@@ -91,6 +92,134 @@ describe('store', () => {
     store.filter = 'issues';
     expect(store.visible).not.toContain(queued);
     store.filter = 'all';
+  });
+
+  it('narrows the list by state, label, tracker and search together', () => {
+    const linux = store.labels.find((l) => l.name === 'Linux ISOs')!;
+    const names = () => store.visible.map((t) => t.name);
+
+    store.labelFilter = linux.id;
+    expect(names()).toEqual([
+      'ubuntu-24.04.1-desktop-amd64.iso',
+      'debian-13.1.0-amd64-netinst.iso',
+      'fedora-workstation-44-x86_64.iso'
+    ]);
+
+    store.filter = 'downloading';
+    expect(names()).toEqual(['ubuntu-24.04.1-desktop-amd64.iso']);
+
+    store.filter = 'all';
+    store.trackerFilter = 'bttracker.debian.org';
+    expect(names()).toEqual(['debian-13.1.0-amd64-netinst.iso']);
+
+    store.trackerFilter = 'tracker.opentrackr.org';
+    store.query = 'FEDORA';
+    expect(names()).toEqual(['fedora-workstation-44-x86_64.iso']);
+
+    store.labelFilter = NO_LABEL;
+    expect(names()).toEqual([]);
+    store.query = '';
+    expect(store.visible.length).toBe(store.labelCounts.get(NO_LABEL));
+    expect(store.visible.every((t) => t.label === null)).toBe(true);
+
+    store.clearFilters();
+    expect(store.visible.length).toBe(store.torrents.length);
+  });
+
+  it('drops selected torrents a label or tracker filter hides', () => {
+    const films = store.labels.find((l) => l.name === 'Open films')!;
+    const film = store.torrents.find((t) => t.label === films.id)!;
+    const other = store.torrents.find((t) => t.label === null)!;
+    store.selectOnly(other.id);
+    store.toggleSelect(film.id);
+
+    store.labelFilter = films.id;
+    expect(store.selection).toEqual([film.id]);
+    store.trackerFilter = 'bt1.archive.org';
+    expect(store.selection).toEqual([]);
+    store.clearFilters();
+  });
+
+  it('counts the torrents under each label and the ones with none', () => {
+    const count = (name: string) =>
+      store.labelCounts.get(store.labels.find((l) => l.name === name)!.id);
+    expect(count('Linux ISOs')).toBe(3);
+    expect(count('Open films')).toBe(3);
+    expect(count('Archive')).toBe(2);
+    expect(store.labelCounts.get(NO_LABEL)).toBe(4);
+  });
+
+  it('lists the trackers torrents came with ahead of the ones from packs', () => {
+    const hosts = store.trackerHosts;
+    expect(hosts[0]).toEqual({ host: 'tracker.blender.example', count: 3, fromPack: false });
+    const firstFromPack = hosts.findIndex((h) => h.fromPack);
+    expect(firstFromPack).toBeGreaterThan(0);
+    expect(hosts.slice(firstFromPack).every((h) => h.fromPack)).toBe(true);
+    expect(new Set(hosts.map((h) => h.host)).size).toBe(hosts.length);
+
+    // A host being filtered by stays listed once no torrent is on it.
+    store.trackerFilter = 'gone.example';
+    expect(store.trackerHosts).toContainEqual({ host: 'gone.example', count: 0, fromPack: false });
+    store.trackerFilter = null;
+  });
+
+  it('sorts by label, with torrents that have none last either way', () => {
+    store.sortKey = 'label';
+    for (const dir of ['asc', 'desc'] as const) {
+      store.sortDir = dir;
+      const labels = store.visible.map((t) => store.labelOf(t)?.name ?? null);
+      const named = labels.filter((name) => name !== null);
+      expect(labels.slice(named.length).every((name) => name === null)).toBe(true);
+      expect(named[0]).toBe(dir === 'asc' ? 'Archive' : 'Open films');
+    }
+    store.sortKey = 'added';
+    store.sortDir = 'asc';
+  });
+
+  it('gives torrents a label and takes it away again', async () => {
+    const films = store.labels.find((l) => l.name === 'Open films')!;
+    const hashes = store.torrents.filter((t) => t.label === null).slice(0, 2).map((t) => t.info_hash);
+    const chosen = () => store.torrents.filter((t) => hashes.includes(t.info_hash));
+    const send = vi.spyOn(api, 'setLabel');
+
+    expect(await store.setLabel(chosen(), films.id)).toBe(true);
+    expect(send).toHaveBeenLastCalledWith(hashes, films.id);
+    expect(chosen().every((t) => t.label === films.id)).toBe(true);
+    expect(store.labelCounts.get(films.id)).toBe(5);
+    expect(store.toasts.at(-1)?.text).toBe('2 torrents labelled Open films');
+    expect(store.toasts.at(-1)?.detail).toBe('Their files stay where they are.');
+
+    // Nothing is sent for torrents that carry the label already.
+    send.mockClear();
+    await store.setLabel(chosen(), films.id);
+    expect(send).not.toHaveBeenCalled();
+
+    await store.setLabel(chosen(), null);
+    expect(chosen().every((t) => t.label === null)).toBe(true);
+    expect(store.toasts.at(-1)?.text).toBe('Label removed from 2 torrents');
+
+    send.mockRejectedValueOnce('That label no longer exists.');
+    expect(await store.setLabel(chosen(), films.id)).toBe(false);
+    expect(store.toasts.at(-1)?.text).toBe('Could not change the label');
+    send.mockRestore();
+  });
+
+  it('stops filtering by a label that is deleted, and frees its torrents', async () => {
+    const before = store.labels;
+    const archive = before.find((l) => l.name === 'Archive')!;
+    store.labelFilter = archive.id;
+    expect(store.visible.length).toBe(2);
+
+    await store.patchSettings({ labels: before.filter((l) => l.id !== archive.id) });
+    expect(store.labelFilter).toBeNull();
+    // Rows that still name the deleted label count as having none.
+    expect(store.labelCounts.get(NO_LABEL)).toBe(6);
+    expect(store.torrents.every((t) => store.labelOf(t)?.id !== archive.id)).toBe(true);
+    await store.refresh();
+    expect(store.torrents.every((t) => t.label !== archive.id)).toBe(true);
+
+    await store.patchSettings({ labels: before });
+    store.clearFilters();
   });
 
   it('pauses a selection while any of it runs, and resumes it otherwise', () => {
