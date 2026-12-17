@@ -10,6 +10,7 @@ import type {
   LimitsStatus,
   PendingAdd,
   ProxyInUse,
+  RemoteStatus,
   SessionSummary,
   Settings,
   TorrentRow
@@ -84,6 +85,16 @@ class Store {
   proxyOnlySupported = $state(false);
   /** Whether Greenhouse checks for and installs its own updates. */
   selfUpdates = $state(true);
+  /** Whether remote control is listening, and where. */
+  remote = $state.raw<RemoteStatus>({
+    listening: false,
+    since: null,
+    problem: null,
+    has_password: false,
+    port: null,
+    lan: false,
+    addresses: []
+  });
 
   /** A newer release the updater found, until it is installed. */
   update = $state<UpdateHandle | null>(null);
@@ -431,6 +442,7 @@ class Store {
     this.proxy = boot.proxy;
     this.proxyOnlySupported = boot.proxy_only_supported;
     this.limits = boot.limits;
+    this.remote = boot.remote ?? this.remote;
     this.selfUpdates = boot.self_updates;
     this.appliedNetwork = networkKey(boot.settings);
     for (const warning of boot.warnings) this.toast('Check your network settings', 'bad', warning);
@@ -459,6 +471,11 @@ class Store {
         );
       }
     );
+    // A remote client can change the labels, which are part of the settings.
+    await listen<Settings>('greenhouse://settings', (event) => {
+      this.settings = event.payload;
+      this.applyChrome();
+    });
     await this.watchPendingAdds();
     this.activity = await api.activityList();
     await listen<ActivityEntry>('greenhouse://activity', (event) => {
@@ -647,7 +664,22 @@ class Store {
     if (LIMIT_SETTINGS.some((key) => key in patch)) {
       this.limits = await api.speedLimits().catch(() => this.limits);
     }
+    if ('remote' in patch) this.remote = await api.remoteStatus().catch(() => this.remote);
     return true;
+  }
+
+  /**
+   * Sets the password remote control asks for. It is kept as a hash, so it
+   * cannot be shown again, and whoever was logged in has to log in again.
+   */
+  async setRemotePassword(password: string): Promise<boolean> {
+    try {
+      this.remote = await api.setRemotePassword(password);
+      return true;
+    } catch (e) {
+      this.toast('Could not set the password', 'bad', String(e));
+      return false;
+    }
   }
 
   /**

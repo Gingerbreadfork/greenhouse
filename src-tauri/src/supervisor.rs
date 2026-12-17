@@ -360,6 +360,7 @@ impl Supervisor {
             state.disk_paused.lock().retain(&live);
             state.pending_moves.lock().retain(&live);
             state.labels.lock().retain(&live);
+            state.remote.keep_only(state, &live);
             let kept: HashSet<String> = live.iter().map(|h| h.to_string()).collect();
             let sources = state.paths.sources_dir();
             tokio::task::spawn_blocking(move || prune_sources(&sources, &kept));

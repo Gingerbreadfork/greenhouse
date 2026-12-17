@@ -214,6 +214,117 @@ describe('Settings', () => {
     });
   });
 
+  describe('remote control', () => {
+    const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
+    const master = () =>
+      screen
+        .getByText('Let other programs control Greenhouse')
+        .closest('.field')!
+        .querySelector<HTMLInputElement>('input[role="switch"]')!;
+    const line = () =>
+      screen.getByText('Let other programs control Greenhouse').closest('.field')!.textContent ?? '';
+
+    it('is off until it has a username and a password, and says what it is', async () => {
+      render(Settings);
+      expect(store.settings?.remote.enabled).toBe(false);
+      expect(line()).toMatch(/Off\. Nothing is listening\./);
+      expect(line()).toMatch(/not tied to your VPN interface and does not go\s+through the proxy/);
+      expect(screen.queryByLabelText('Remote control username')).toBeNull();
+
+      // Switched on with nothing set, it only opens to take them.
+      await fireEvent.click(master());
+      expect(store.settings?.remote.enabled).toBe(false);
+      expect(line()).toMatch(/Set a username and a password and it is switched on\./);
+
+      await fireEvent.change(field('Remote control username'), { target: { value: ' ada ' } });
+      await vi.waitFor(() => expect(store.settings?.remote.username).toBe('ada'));
+      expect(store.settings?.remote.enabled).toBe(false);
+
+      // A short password is not sent, and is said to be short.
+      const sent = vi.spyOn(api, 'setRemotePassword');
+      const password = field('Remote control password');
+      await fireEvent.input(password, { target: { value: 'short' } });
+      await fireEvent.change(password);
+      expect(screen.getByText('A password needs at least 8 characters.')).toBeTruthy();
+      expect(sent).not.toHaveBeenCalled();
+
+      await fireEvent.input(password, { target: { value: 'correct horse' } });
+      await fireEvent.change(password);
+      await vi.waitFor(() => expect(store.settings?.remote.enabled).toBe(true), { timeout: 3000 });
+      expect(sent).toHaveBeenCalledWith('correct horse');
+      await vi.waitFor(() =>
+        expect(line()).toMatch(/Listening on port 8073 since .*, for this computer only\./)
+      );
+      // What was typed is gone, and nothing that was stored is put in its place.
+      expect(password.value).toBe('');
+      expect(password.placeholder).toMatch(/Password set/);
+      expect(JSON.stringify(store.settings)).not.toContain('correct horse');
+      expect(screen.getByText('http://127.0.0.1:8073')).toBeTruthy();
+      sent.mockRestore();
+    });
+
+    it('says plainly what allowing other devices means', async () => {
+      render(Settings);
+      const row = screen.getByText('Allow other devices on the network').closest('.field')!;
+      expect(row.textContent).toMatch(/nothing is encrypted: the password and everything\s+else/);
+      expect(row.textContent).toMatch(/reverse proxy with HTTPS in front, or reach\s+Greenhouse over a VPN/);
+      expect(store.settings?.remote.allow_lan).toBe(false);
+
+      await fireEvent.click(row.querySelector('input[role="switch"]')!);
+      await vi.waitFor(() => expect(store.remote.lan).toBe(true));
+      expect(line()).toMatch(/for this computer and others on your network\./);
+      const address = screen.getByText('Address to give a client').closest('.field')!;
+      expect(address.textContent).toMatch(/such as http:\/\/192\.168\.1\.20:8073\./);
+      await fireEvent.click(row.querySelector('input[role="switch"]')!);
+      await vi.waitFor(() => expect(store.remote.lan).toBe(false));
+    });
+
+    it('says so when the port is taken, and listens again on another', async () => {
+      render(Settings);
+      const port = field('Remote control port');
+      await fireEvent.change(port, { target: { value: '8080' } });
+      await vi.waitFor(() => expect(store.remote.listening).toBe(false));
+      expect(line()).toMatch(/Not listening\. Port 8080 is in use by another program\./);
+      expect(store.settings?.remote.enabled).toBe(true);
+
+      await fireEvent.change(port, { target: { value: '9001' } });
+      await vi.waitFor(() => expect(store.remote.port).toBe(9001));
+      expect(line()).toMatch(/Listening on port 9001/);
+      // An emptied field goes back to the usual port.
+      await fireEvent.change(port, { target: { value: '' } });
+      await vi.waitFor(() => expect(store.settings?.remote.port).toBe(8073));
+    });
+
+    it('takes other host names, and refuses what is not one', async () => {
+      render(Settings);
+      const hosts = field('Other host names remote control answers to');
+      await fireEvent.change(hosts, { target: { value: 'nas.local, greenhouse.example.org' } });
+      await vi.waitFor(() =>
+        expect(store.settings?.remote.hosts).toEqual(['nas.local', 'greenhouse.example.org'])
+      );
+      await fireEvent.change(hosts, { target: { value: 'bad!host' } });
+      await vi.waitFor(() =>
+        expect(store.toasts.some((t) => t.text === 'Could not save remote control')).toBe(true)
+      );
+      expect(store.settings?.remote.hosts).toEqual(['nas.local', 'greenhouse.example.org']);
+    });
+
+    it('cannot be left on without a username, and turns off', async () => {
+      render(Settings);
+      const name = field('Remote control username');
+      await fireEvent.change(name, { target: { value: '' } });
+      await vi.waitFor(() =>
+        expect(store.toasts.some((t) => /needs a username/.test(t.detail ?? ''))).toBe(true)
+      );
+      expect(store.settings?.remote).toMatchObject({ enabled: true, username: 'ada' });
+
+      await fireEvent.click(master());
+      await vi.waitFor(() => expect(store.settings?.remote.enabled).toBe(false));
+      await vi.waitFor(() => expect(line()).toMatch(/Off\. Nothing is listening\./));
+      expect(screen.queryByLabelText('Remote control username')).toBeNull();
+    });
+  });
+
   describe('speed limits', () => {
     const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
     const day = (name: string) => screen.getByRole('button', { name });

@@ -119,6 +119,11 @@ impl SeedLedger {
         self.dirty = true;
     }
 
+    /// How long a torrent has seeded in all, in seconds.
+    pub fn seeded_seconds(&self, info_hash: &str) -> u64 {
+        self.records.get(info_hash).map_or(0, |record| record.seeded_ms / 1000)
+    }
+
     /// Forgets a torrent that has been deleted, so adding it again starts
     /// from nothing.
     pub fn forget(&mut self, info_hash: &str) {

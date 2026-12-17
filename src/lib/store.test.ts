@@ -19,6 +19,26 @@ describe('store', () => {
     expect(store.torrents.length).toBeGreaterThan(0);
   });
 
+  it('takes the settings a remote client changed, so the next save keeps them', async () => {
+    const before = store.settings!;
+    const label = {
+      id: 'label-remote',
+      name: 'tv-sonarr',
+      download_dir: '',
+      seed_ratio_limit: null,
+      seed_time_limit_minutes: null,
+      tracker_hosts: []
+    };
+    listeners.get('greenhouse://settings')?.({
+      payload: { ...before, labels: [...before.labels, label] }
+    });
+    expect(store.settings?.labels.at(-1)?.name).toBe('tv-sonarr');
+
+    await store.patchSettings({ compact: !before.compact });
+    expect(store.settings?.labels.at(-1)?.name).toBe('tv-sonarr');
+    await store.patchSettings({ compact: before.compact, labels: before.labels });
+  });
+
   it('counts a download waiting for disk space as needing attention', () => {
     const waiting = store.torrents.filter((t) => t.waiting_for_space);
     const failed = store.torrents.filter((t) => t.state === 'error');

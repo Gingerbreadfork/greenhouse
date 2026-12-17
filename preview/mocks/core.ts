@@ -12,6 +12,14 @@ import {
 } from '../fixtures';
 import { byHand, decide, scheduleAround, statusOf, type Position } from '../limits';
 import { detailOf, pickFiles, piecesOf } from '../pieces';
+import {
+  TAKEN_PORT,
+  checkPassword,
+  checkRemote,
+  follow,
+  remoteStatusOf,
+  type RemoteKept
+} from '../remote';
 import type {
   ProxyInUse,
   ProxySettings,
@@ -151,6 +159,25 @@ if (proxyQuery !== null) {
   useProxy(state.settings.proxy);
 }
 
+/** The password and the listener of the preview's remote control. */
+let remoteKept: RemoteKept = { hasPassword: false, since: null };
+
+const remoteQuery =
+  typeof location !== 'undefined' ? new URLSearchParams(location.search).get('remote') : null;
+if (remoteQuery !== null) {
+  const remote = {
+    ...state.settings.remote,
+    enabled: true,
+    username: 'greenhouse',
+    port: remoteQuery === 'taken' ? TAKEN_PORT : state.settings.remote.port,
+    allow_lan: remoteQuery === 'lan'
+  };
+  state.settings = { ...state.settings, remote };
+  // Up for a while already, as it is after a launch.
+  remoteKept = follow(remote, { hasPassword: true, since: null });
+  if (remoteKept.since !== null) remoteKept.since -= 47 * 60;
+}
+
 /** Where the speed limits switch of the preview stands. */
 let position: Position = { slow: false, held: null };
 
@@ -255,6 +282,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         proxy: proxyInUse,
         proxy_only_supported: true,
         limits: limitsNow(),
+        remote: remoteStatusOf(state.settings.remote, remoteKept),
         warnings: [],
         settings_problem: null,
         self_updates: true
@@ -311,6 +339,8 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
       ] as T;
     case 'save_settings': {
       checkProxy(args?.next.proxy);
+      checkRemote(args?.next.remote, remoteKept);
+      remoteKept = follow(args?.next.remote, remoteKept, state.settings.remote);
       const same = (a: SpeedSchedule, b: SpeedSchedule) => JSON.stringify(a) === JSON.stringify(b);
       // A schedule that was changed decides at once.
       if (!same(state.settings.speed_schedule, args?.next.speed_schedule)) position.held = null;
@@ -326,6 +356,13 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
       live = live.map((t) => (hashes.includes(t.info_hash) ? { ...t, label } : t));
       return hashes.length as T;
     }
+    case 'remote_status':
+      return remoteStatusOf(state.settings.remote, remoteKept) as T;
+    case 'set_remote_password':
+      checkPassword(String(args?.password ?? ''));
+      await delay(300);
+      remoteKept = follow(state.settings.remote, { ...remoteKept, hasPassword: true });
+      return remoteStatusOf(state.settings.remote, remoteKept) as T;
     case 'speed_limits':
       return limitsNow() as T;
     case 'set_slow_limits':

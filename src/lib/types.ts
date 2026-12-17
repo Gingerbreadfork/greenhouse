@@ -215,6 +215,33 @@ export interface ProxySettings {
   only: boolean;
 }
 
+/** The listener other programs control Greenhouse through. */
+export interface RemoteSettings {
+  enabled: boolean;
+  port: number;
+  username: string;
+  /** Listen for other devices on the network, not this machine alone. */
+  allow_lan: boolean;
+  /** Other names a client may reach Greenhouse by. */
+  hosts: string[];
+}
+
+/** Whether remote control is listening, and where. */
+export interface RemoteStatus {
+  listening: boolean;
+  /** When it started listening, in seconds since 1970. */
+  since: number | null;
+  /** Why it is not listening although it is turned on. */
+  problem: string | null;
+  /** Whether a password has been set. The password itself is never sent here. */
+  has_password: boolean;
+  port: number | null;
+  /** Whether other devices can reach it as it is listening now. */
+  lan: boolean;
+  /** The addresses to give a client, the one for this machine first. */
+  addresses: string[];
+}
+
 /** What the running engine does about the proxy. */
 export interface ProxyInUse {
   /** Outgoing connections go through a proxy. */
@@ -264,6 +291,7 @@ export interface Settings {
   bind_interface: string;
   blocklist_url: string;
   proxy: ProxySettings;
+  remote: RemoteSettings;
   incomplete_dir: string;
   watch_dir: string;
   skip_types_enabled: boolean;
@@ -305,6 +333,7 @@ export interface Bootstrap {
   /** Whether this system can turn off everything that goes around a proxy. */
   proxy_only_supported: boolean;
   limits: LimitsStatus;
+  remote: RemoteStatus;
   warnings: string[];
   /** Why the saved settings were not used, when they could not be read. */
   settings_problem: string | null;
@@ -321,6 +350,7 @@ export interface ActivityEntry {
     | 'finished'
     | 'stopped'
     | 'moved'
+    | 'removed'
     | 'trackers'
     | 'waiting'
     | 'resumed';

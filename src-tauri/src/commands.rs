@@ -18,6 +18,7 @@ use crate::feeds::{self, FeedStatus, FeedsState};
 use crate::labels;
 use crate::proxy;
 use crate::relocate;
+use crate::remote;
 use crate::resume;
 use crate::scrape;
 use crate::seeding::SeedLedger;
@@ -72,6 +73,8 @@ pub struct AppState {
     pub settings_problem: Option<String>,
     /// What this launch was asked to open, until the window collects it.
     pub launch_arguments: Mutex<Vec<String>>,
+    /// The remote control listener, its logins and what it keeps.
+    pub remote: remote::Remote,
 }
 
 impl AppState {
@@ -203,6 +206,8 @@ pub struct Bootstrap {
     pub proxy_only_supported: bool,
     /// Which pair of speed limits is in force.
     pub limits: speed::Status,
+    /// Whether remote control is listening, and where.
+    pub remote: remote::Status,
     pub warnings: Vec<String>,
     /// Why the saved settings were not used, when they could not be read.
     pub settings_problem: Option<String>,
@@ -228,6 +233,7 @@ pub fn bootstrap(state: tauri::State<'_, AppState>) -> Bootstrap {
         proxy: proxy::InUse::of(state.engine.get().proxy.as_ref()),
         proxy_only_supported: proxy::ONLY_SUPPORTED,
         limits: state.speed.lock().status(),
+        remote: state.remote.status(&state.settings.read().remote),
         warnings: state.startup_warnings.clone(),
         settings_problem: state.settings_problem.clone(),
         self_updates: crate::flatpak::app_id().is_none(),
@@ -266,6 +272,7 @@ pub fn quit(app: tauri::AppHandle) {
 /// Checks settings before they are saved and puts their labels in order.
 fn tidy_settings(next: &mut Settings) -> CmdResult<()> {
     next.proxy.tidy()?;
+    next.remote.tidy()?;
     next.speed_schedule.tidy();
     feeds::validate(&next.feeds)?;
     labels::tidy(&mut next.labels)?;
@@ -294,13 +301,18 @@ pub async fn save_settings(
     }
     let tray = (app.clone(), next.close_to_background);
     let _ = app.run_on_main_thread(move || background::sync_tray(&tray.0, tray.1));
-    store_settings(&state, next)
+    let saved = store_settings(&state, next)?;
+    remote::apply(&app).await;
+    Ok(saved)
 }
 
 /// Saves settings and puts them to use, apart from the tray and the login
 /// entry, which need the app. A label that is gone is taken off its torrents.
 pub fn store_settings(state: &AppState, mut next: Settings) -> CmdResult<Settings> {
     tidy_settings(&mut next)?;
+    if next.remote.enabled && !state.remote.has_password() {
+        return Err("Remote control needs a password before it can be turned on.".into());
+    }
     settings::save(&state.paths.settings_file(), &next).map_err(err)?;
     {
         // Both are held so a check in flight cannot record the old address.
@@ -316,6 +328,31 @@ pub fn store_settings(state: &AppState, mut next: Settings) -> CmdResult<Setting
     }
     speed::apply(state);
     Ok(next)
+}
+
+/// Whether remote control is listening, and where.
+#[tauri::command]
+pub fn remote_status(state: tauri::State<'_, AppState>) -> remote::Status {
+    state.remote.status(&state.settings.read().remote)
+}
+
+/// Sets the remote control password, which is kept only as a hash. Whoever
+/// was logged in with the old one is logged out.
+#[tauri::command]
+pub async fn set_remote_password(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    password: String,
+) -> CmdResult<remote::Status> {
+    // Hashing is slow on purpose, so it is kept off the threads that answer.
+    let hashing = app.clone();
+    tokio::task::spawn_blocking(move || {
+        hashing.state::<AppState>().remote.set_password(&password)
+    })
+    .await
+    .map_err(err)??;
+    remote::apply(&app).await;
+    Ok(state.remote.status(&state.settings.read().remote))
 }
 
 /// Which pair of speed limits is in force, and when that next changes.
@@ -400,11 +437,17 @@ pub async fn torrent_action(
     id: usize,
     action: String,
 ) -> CmdResult<()> {
+    torrent_action_inner(&state, id, &action).await
+}
+
+/// Pauses, starts, forgets or deletes a torrent. Deleting removes its own
+/// files and everything kept for it.
+pub async fn torrent_action_inner(state: &AppState, id: usize, action: &str) -> CmdResult<()> {
     let info_hash = state
         .session()
         .get(id.into())
         .map(|handle| handle.info_hash().as_string());
-    match action.as_str() {
+    match action {
         "pause" => state.api().api_torrent_action_pause(id.into()).await.map(|_| ()),
         "start" => state.api().api_torrent_action_start(id.into()).await.map(|_| ()),
         "forget" => state.api().api_torrent_action_forget(id.into()).await.map(|_| ()),
@@ -415,7 +458,7 @@ pub async fn torrent_action(
     let Some(info_hash) = info_hash else {
         return Ok(());
     };
-    match action.as_str() {
+    match action {
         "pause" => {
             state.queue_paused.lock().remove(&info_hash);
             state.disk_paused.lock().remove(&info_hash);
@@ -429,6 +472,7 @@ pub async fn torrent_action(
             if action == "delete" {
                 state.seeding.lock().forget(&info_hash);
                 state.labels.lock().set(&info_hash, None);
+                state.remote.forget(&info_hash);
                 let _ = tokio::fs::remove_file(state.paths.source_file(&info_hash)).await;
             }
         }
@@ -1010,6 +1054,22 @@ fn staged_from_text(value: &str) -> CmdResult<Staged> {
     })
 }
 
+/// What an add that skips the sheet may still choose. Whatever is left out
+/// follows the saved defaults.
+#[derive(Default)]
+pub struct AddChoices {
+    /// The name to show until the torrent gives its own.
+    pub name: Option<String>,
+    /// No folder means the label's, or the usual one.
+    pub download_dir: Option<String>,
+    /// The id of a label, empty for none. Left out, its trackers decide.
+    pub label: Option<String>,
+    pub start_paused: Option<bool>,
+    /// What asked for the add, for the activity log.
+    pub origin: Option<String>,
+    pub feed_item: Option<(String, String)>,
+}
+
 /// Queues a magnet link or torrent URL with the saved defaults. It is added
 /// in the background once its metadata arrives. No folder means the label's,
 /// or the usual one.
@@ -1022,29 +1082,41 @@ pub fn queue_with_defaults<R: tauri::Runtime>(
     origin: Option<String>,
     feed_item: Option<(String, String)>,
 ) -> CmdResult<()> {
+    let choices =
+        AddChoices { name, download_dir, label, start_paused: None, origin, feed_item };
+    queue_add(app, source, choices)
+}
+
+/// Queues a magnet link or torrent URL to be added in the background once
+/// its metadata arrives.
+pub fn queue_add<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    source: String,
+    choices: AddChoices,
+) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let mut entry = staged_from_text(&source)?;
-    entry.name = entry.name.or(name);
+    entry.name = entry.name.or(choices.name);
 
     let token = uuid::Uuid::new_v4().to_string();
     let request = {
         let settings = state.settings.read();
         CommitRequest {
             token: token.clone(),
-            download_dir: download_dir.unwrap_or_default(),
-            start_paused: settings.start_paused,
+            download_dir: choices.download_dir.unwrap_or_default(),
+            start_paused: choices.start_paused.unwrap_or(settings.start_paused),
             use_auto_packs: settings.auto_apply_trackers,
             pack_ids: Vec::new(),
             extra_trackers: Vec::new(),
             selected_files: None,
-            label,
+            label: choices.label,
         }
     };
     entry.queued = Some(Queued {
         request,
         since: SystemTime::now(),
-        origin,
-        feed_item,
+        origin: choices.origin,
+        feed_item: choices.feed_item,
     });
     {
         let mut staged = state.staged.lock();
@@ -1246,6 +1318,8 @@ async fn run_queued<R: tauri::Runtime>(
             let _ = app.emit("greenhouse://added", added);
         }
         Err(error) => {
+            // The engine quotes the address it could not use, passkey and all.
+            let error = torrentsrc::without_secrets(&error);
             if let Some((feed, item)) = &queued.feed_item {
                 feeds::release_item(state, feed, item);
             }
@@ -1306,19 +1380,36 @@ pub async fn resolve_staged<R: tauri::Runtime>(
 /// Drops a staged source, stopping its lookup and any add waiting on it.
 #[tauri::command]
 pub fn discard_staged(state: tauri::State<'_, AppState>, token: String) {
+    discard_inner(&state, &token);
+}
+
+pub fn discard_inner(state: &AppState, token: &str) {
     let queued = {
         let mut staged = state.staged.lock();
-        let removed = staged.remove(&token);
-        if let Some(lookup) = state.resolving.lock().remove(&token) {
+        let removed = staged.remove(token);
+        if let Some(lookup) = state.resolving.lock().remove(token) {
             lookup.task.abort();
         }
         removed.and_then(|s| s.queued)
     };
     if let Some(queued) = queued {
         if let Some((feed, item)) = &queued.feed_item {
-            feeds::release_item(&state, feed, item);
+            feeds::release_item(state, feed, item);
         }
-        save_queue(&state);
+        save_queue(state);
+    }
+}
+
+/// Changes the label an add still waiting for its details will be given.
+/// An empty id means none.
+pub fn relabel_pending(state: &AppState, token: &str, label: &str) {
+    let queued = state.staged.lock().get_mut(token).map(|staged| {
+        if let Some(queued) = staged.queued.as_mut() {
+            queued.request.label = Some(label.to_string());
+        }
+    });
+    if queued.is_some() {
+        save_queue(state);
     }
 }
 
@@ -1512,6 +1603,16 @@ pub async fn add_file_with_defaults(
     source: String,
     bytes: Bytes,
 ) -> CmdResult<CommitResult> {
+    add_file(state, source, bytes, &AddChoices::default()).await
+}
+
+/// Adds a .torrent file without the add sheet.
+pub async fn add_file(
+    state: &AppState,
+    source: String,
+    bytes: Bytes,
+    choices: &AddChoices,
+) -> CmdResult<CommitResult> {
     let staged = Staged {
         kind: "file".into(),
         source,
@@ -1533,13 +1634,13 @@ pub async fn add_file_with_defaults(
         let settings = state.settings.read();
         CommitRequest {
             token: String::new(),
-            download_dir: String::new(),
-            start_paused: settings.start_paused,
+            download_dir: choices.download_dir.clone().unwrap_or_default(),
+            start_paused: choices.start_paused.unwrap_or(settings.start_paused),
             use_auto_packs: settings.auto_apply_trackers,
             pack_ids: Vec::new(),
             extra_trackers: Vec::new(),
             selected_files: default_selection(&staged),
-            label: None,
+            label: choices.label.clone(),
         }
     };
     commit_resolved(state, &staged, &request).await
@@ -2049,7 +2150,7 @@ async fn attach(
     added
 }
 
-fn magnet_for(info_hash: &str, name: Option<&str>, trackers: &[String]) -> String {
+pub(crate) fn magnet_for(info_hash: &str, name: Option<&str>, trackers: &[String]) -> String {
     use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
     let mut uri = format!("magnet:?xt=urn:btih:{info_hash}");
     if let Some(name) = name {
@@ -2939,7 +3040,7 @@ fn elsewhere(state: &AppState, ids: Vec<usize>, base: &Path) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3025,7 +3126,7 @@ mod tests {
     const QUIET_TRACKER: &str = "&tr=udp%3A%2F%2F127.0.0.1%3A1%2Fannounce";
 
     /// A mock app around a real engine. Offline, nothing leaves the machine.
-    async fn test_app(name: &str, online: bool) -> tauri::App<tauri::test::MockRuntime> {
+    pub(crate) async fn test_app(name: &str, online: bool) -> tauri::App<tauri::test::MockRuntime> {
         test_app_bound(name, online, None).await
     }
 
@@ -3104,6 +3205,11 @@ mod tests {
             startup_warnings: vec![],
             settings_problem: None,
             launch_arguments: Mutex::new(vec![]),
+            remote: remote::Remote::load(&Paths {
+                config_dir: root.join("config"),
+                data_dir: root.join("data"),
+                dht_file: None,
+            }),
         });
         app
     }

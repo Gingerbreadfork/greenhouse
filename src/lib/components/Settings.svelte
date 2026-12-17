@@ -7,6 +7,14 @@
   import { bytes, uptime } from '../format';
   import { portOf, proxyReady, proxyTestText } from '../proxy';
   import {
+    REMOTE_PORT,
+    hostsOf,
+    remoteAddress,
+    remoteLine,
+    remoteReady,
+    tooShort
+  } from '../remote';
+  import {
     DAY_NAMES,
     SLOW_LIMITS_KEYS,
     WEEK,
@@ -15,7 +23,13 @@
     scheduleText,
     timeValue
   } from '../limits';
-  import type { BlocklistStatus, NetInterface, ProxySettings, SpeedSchedule } from '../types';
+  import type {
+    BlocklistStatus,
+    NetInterface,
+    ProxySettings,
+    RemoteSettings,
+    SpeedSchedule
+  } from '../types';
 
   const settings = $derived(store.settings!);
 
@@ -159,6 +173,51 @@
       tested = { text: String(e), tone: 'bad' };
     } finally {
       testing = false;
+    }
+  }
+
+  const remote = $derived(settings.remote);
+  /** Opened to take a username and a password, before it can be switched on. */
+  let remoteOpen = $state(false);
+  const remoteShown = $derived(remote.enabled || remoteOpen);
+  /** The new password as typed. What is kept is a hash, so there is none to show. */
+  let remotePassword = $state('');
+  const remoteStatus = $derived(remoteLine(remote, store.remote, remoteOpen));
+  const remoteWhere = $derived(remoteAddress(remote, store.remote));
+
+  /** Remote control is switched on as soon as it has a username and a password. */
+  async function patchRemote(patch: Partial<RemoteSettings>) {
+    const next = { ...remote, ...patch };
+    if (remoteOpen && remoteReady(next, store.remote)) next.enabled = true;
+    if ((await store.patchSettings({ remote: next }, 'remote control')) && next.enabled) {
+      remoteOpen = false;
+    }
+  }
+
+  function toggleRemote(on: boolean) {
+    if (!on) {
+      remoteOpen = false;
+      void patchRemote({ enabled: false });
+    } else if (remoteReady(remote, store.remote)) {
+      void patchRemote({ enabled: true });
+    } else {
+      remoteOpen = true;
+    }
+  }
+
+  async function setRemotePassword() {
+    if (remotePassword === '' || tooShort(remotePassword)) return;
+    if (!(await store.setRemotePassword(remotePassword))) return;
+    remotePassword = '';
+    if (remoteOpen) await patchRemote({});
+  }
+
+  async function copyRemoteAddress() {
+    try {
+      await navigator.clipboard.writeText(remoteWhere.address);
+      store.toast('Address copied', 'good', remoteWhere.address);
+    } catch {
+      store.toast('Could not copy the address', 'bad');
     }
   }
 
@@ -883,6 +942,124 @@
   </section>
 
   <section class="group">
+    <h2>Remote control</h2>
+    <div class="field wrap">
+      <div class="field-text">
+        <span class="label">Let other programs control Greenhouse</span>
+        <span class="hint">
+          Sonarr, Radarr, autobrr, cross-seed and other tools that can drive qBittorrent can add,
+          watch and remove torrents here, through the part of its Web API they use. No web page is
+          served. This is a control port: it is not tied to your VPN interface and does not go
+          through the proxy.
+        </span>
+        <span class={['hint', remoteStatus.tone]} role="status">{remoteStatus.text}</span>
+      </div>
+      <Switch checked={remoteShown} onchange={toggleRemote} />
+    </div>
+    {#if remoteShown}
+      <div class="field stack wrap">
+        <div class="field-text">
+          <span class="label">Username and password</span>
+          <span class={['hint', { bad: tooShort(remotePassword) }]}>
+            {#if tooShort(remotePassword)}
+              A password needs at least 8 characters.
+            {:else if store.remote.has_password}
+              Every client has to log in with these: there is no way in without them, from this
+              computer or any other. The password is kept as a salted hash and is not shown
+              again. Type a new one to change it, which logs every client out.
+            {:else}
+              Every client has to log in with these: there is no way in without them, from this
+              computer or any other. The password is kept as a salted hash, not as you type it.
+            {/if}
+          </span>
+        </div>
+        <div class="pair">
+          <input
+            class="wide"
+            value={remote.username}
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            placeholder="Username"
+            aria-label="Remote control username"
+            onchange={(e) => patchRemote({ username: e.currentTarget.value.trim() })}
+          />
+          <input
+            class="wide"
+            type="password"
+            bind:value={remotePassword}
+            autocomplete="new-password"
+            placeholder={store.remote.has_password ? 'Password set. Type a new one to change it' : 'Password'}
+            aria-label="Remote control password"
+            onchange={setRemotePassword}
+          />
+        </div>
+      </div>
+      <div class="field wrap">
+        <div class="field-text">
+          <span class="label">Port</span>
+          <span class="hint">
+            {REMOTE_PORT} unless you choose another. qBittorrent's own is 8080, so the two can
+            run side by side.
+          </span>
+        </div>
+        <div class="rate">
+          <input
+            type="number"
+            min="1"
+            max="65535"
+            value={remote.port || ''}
+            placeholder={String(REMOTE_PORT)}
+            aria-label="Remote control port"
+            onchange={(e) => patchRemote({ port: portOf(e.currentTarget.value) || REMOTE_PORT })}
+          />
+          <span class="unit">port</span>
+        </div>
+      </div>
+      <div class="field wrap">
+        <div class="field-text">
+          <span class="label">Address to give a client</span>
+          <span class="path address">{remoteWhere.address}</span>
+          <span class="hint">{remoteWhere.hint}</span>
+        </div>
+        <button class="btn" onclick={copyRemoteAddress}>Copy</button>
+      </div>
+      <div class="field wrap">
+        <div class="field-text">
+          <span class="label">Allow other devices on the network</span>
+          <span class="hint">
+            Off, only programs on this computer can connect. On, anything that can reach this
+            computer can try to log in, and nothing is encrypted: the password and everything
+            else cross the network as they are. That suits a home network you trust. For anything
+            beyond it, keep this off and put a reverse proxy with HTTPS in front, or reach
+            Greenhouse over a VPN.
+          </span>
+        </div>
+        <Switch checked={remote.allow_lan} onchange={(on) => patchRemote({ allow_lan: on })} />
+      </div>
+      <div class="field stack wrap">
+        <div class="field-text">
+          <span class="label">Other names it answers to</span>
+          <span class="hint">
+            A request is answered only when it was sent to this computer's own address. If a
+            client reaches Greenhouse by a name instead, such as one a reverse proxy gives it,
+            list the name here. Separate several with commas.
+          </span>
+        </div>
+        <input
+          class="wide"
+          value={remote.hosts.join(', ')}
+          spellcheck="false"
+          autocapitalize="off"
+          placeholder="greenhouse.example.org"
+          aria-label="Other host names remote control answers to"
+          onchange={(e) => patchRemote({ hosts: hostsOf(e.currentTarget.value) })}
+        />
+      </div>
+    {/if}
+  </section>
+
+  <section class="group">
     <h2>Background</h2>
     <div class="field wrap">
       <div class="field-text">
@@ -1180,6 +1357,11 @@
   }
 
   .path { color: var(--ink-dim); }
+
+  .path.address {
+    font-variant-numeric: tabular-nums;
+    user-select: text;
+  }
 
   .hint.good { color: var(--ink-dim); }
   .hint.bad { color: var(--alarm); }

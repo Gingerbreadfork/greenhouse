@@ -275,9 +275,52 @@ pub fn looks_like_source(s: &str) -> bool {
         || is_info_hash(s)
 }
 
+/// Text with every address in it cut down to its scheme and host, and every
+/// magnet link to its info hash. A passkey lives in the rest of an address.
+pub fn without_secrets(text: &str) -> String {
+    use std::sync::LazyLock;
+    static ADDRESS: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b((?:https?|udp|wss?)://)(?:[^\s/?#"'<>@]*@)?([^\s/?#"'<>()]*)[^\s"'<>()]*"#)
+            .ok()
+    });
+    static MAGNET: LazyLock<Option<regex::Regex>> =
+        LazyLock::new(|| regex::Regex::new(r#"(?i)\bmagnet:\?[^\s"'<>]*"#).ok());
+    let (Some(address), Some(magnet)) = (ADDRESS.as_ref(), MAGNET.as_ref()) else {
+        return String::new();
+    };
+    let text = magnet.replace_all(text, |found: &regex::Captures<'_>| {
+        match parse_magnet(&found[0]).info_hash {
+            Some(hash) => format!("magnet:?xt=urn:btih:{hash}"),
+            None => "magnet:".to_string(),
+        }
+    });
+    address.replace_all(&text, "$1$2").into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_are_cut_out_of_addresses_in_text() {
+        let said = "error sending request for url (https://tracker.example/a/PASSKEY/announce?x=1): refused";
+        assert_eq!(
+            without_secrets(said),
+            "error sending request for url (https://tracker.example): refused"
+        );
+        assert_eq!(
+            without_secrets("udp://user:secret@tracker.example:6969/announce failed"),
+            "udp://tracker.example:6969 failed"
+        );
+        let magnet = "bad magnet:?xt=urn:btih:CAB507494D02EBB1178B38F2E9D7BE299C86B862\
+                      &tr=https%3A%2F%2Ftracker.example%2FPASSKEY%2Fannounce here";
+        let cleaned = without_secrets(magnet);
+        assert_eq!(
+            cleaned,
+            "bad magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862 here"
+        );
+        assert_eq!(without_secrets("nothing to hide in /home/you"), "nothing to hide in /home/you");
+    }
 
     #[test]
     fn parses_magnet_fields() {

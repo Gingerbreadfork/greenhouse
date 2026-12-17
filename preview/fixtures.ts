@@ -496,6 +496,7 @@ export const settings: Settings = {
   bind_interface: '',
   blocklist_url: '',
   proxy: { enabled: false, host: '', port: 1080, username: '', password: '', only: false },
+  remote: { enabled: false, port: 8073, username: '', allow_lan: false, hosts: [] },
   incomplete_dir: '/home/you/Downloads/.incomplete',
   watch_dir: '',
   skip_types_enabled: true,

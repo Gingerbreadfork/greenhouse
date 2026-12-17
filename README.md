@@ -217,7 +217,8 @@ watched is fetched first, so you can start a film seconds after adding it.
 
 **Activity.** A dated record of what was added, finished, moved, stopped
 seeding, had its trackers rewritten or failed, and what asked for it: you, a
-feed, the watch folder or a magnet that waited for peers.
+feed, the watch folder, a program using remote control or a magnet that
+waited for peers.
 
 **Watching.** A per-torrent inspector with progress, peers, per-file progress
 and trackers. Its piece map shows what has arrived, what is still to come and
@@ -285,6 +286,87 @@ Opening it again from your apps brings the window back.
 with a second launch handing the link to the running window. Remembers its size
 and position. Desktop notification when a download finishes, with a button to
 test it.
+
+---
+
+## Remote control
+
+Sonarr, Radarr, Prowlarr, autobrr and cross-seed do not know Greenhouse, but
+they all know how to drive qBittorrent. Turn on *Remote control* in Settings
+and Greenhouse answers the part of qBittorrent's Web API those tools use, so
+it can sit where qBittorrent would. It is an API only: no web page is served.
+
+**Pointing Sonarr at it.** In Settings, turn on *Let other programs control
+Greenhouse* and give it a username and a password. In Sonarr, add a download
+client of the kind *qBittorrent* with host `127.0.0.1`, port `8073`, that
+username and password, and a category such as `tv-sonarr`. *Test* makes the
+category, which in Greenhouse is a label. Radarr, Prowlarr and autobrr are set
+up the same way. A Sonarr in a container or on another machine cannot reach
+`127.0.0.1`: turn on *Allow other devices on the network* and give it this
+computer's address.
+
+**What a client gets.** A torrent it adds goes the way the watch folder's and
+the feeds' do: tracker packs on public torrents only, skipped file types, the
+queue, the incomplete folder, and a label by tracker when it names no
+category. The activity log says which program asked, by the name it gives
+itself, and records what a client removed. It can pause, resume, remove with
+or without the files, change the category and move a torrent to another
+folder, which is the same move as *Move to…*. The save path and content path
+it reads are where the files are at that moment, in the incomplete folder
+included. A torrent whose magnet link is still looking for its details is
+listed as fetching metadata.
+
+**Categories are labels.** Making a category makes a label, its save path is
+the label's folder, and removing it deletes the label and leaves the files.
+Labels are told apart without regard to case, so `tv` and `TV` are one
+category, listed under the label's own spelling. Give the client that
+spelling. Tags a client sets are kept for it and given back, and are not shown
+in Greenhouse.
+
+**Seeding limits are Greenhouse's.** A ratio or seeding time a client sends
+with a torrent is not held. Each torrent reports the limit that is in force
+for it, from Settings or from its label, so a client that waits for seeding
+to end before it removes a download waits for that one. Set the limit on the
+label the client's category is.
+
+**What is not there.** Greenhouse answers as qBittorrent 4.6.7, Web API
+2.9.3, the last before pausing was renamed stopping, and takes the newer
+names as well. `sync/maindata` is not answered, so phone apps and web
+interfaces that live on it do not work. Some calls are taken and answered
+with nothing done, because Greenhouse has no such thing: rechecking, which
+happens anyway when a torrent is added, announcing again, which the engine
+does by itself after a failure, queue priority, share and speed limits for
+one torrent, content layout, skipping the check of existing files, and
+changing preferences. A forced start starts the torrent in its turn in the
+queue. Anything else answers 404. cross-seed needs `useClientTorrents`, since
+there is no qBittorrent folder of torrent files for it to read, and to inject
+beside existing files it needs the incomplete folder off.
+
+**What keeps it safe.**
+
+- It is off until you turn it on, and cannot be on without a username and a
+  password. Nothing is let in without logging in, from this computer or any
+  other.
+- It listens on `127.0.0.1` alone unless you allow other devices, and then on
+  IPv4. Nothing is encrypted, the password included, so that is for a home
+  network you trust. For anything beyond it, put a reverse proxy with HTTPS
+  in front or reach Greenhouse over a VPN.
+- The password is kept as a salted PBKDF2-SHA256 hash of 600,000 rounds, in
+  `remote-password.json` beside the settings, and is never shown again.
+  Changing it logs every client out. A session ends after an hour unused.
+- Five wrong logins from one address and it is turned away for half an hour.
+  Behind a reverse proxy every client counts as the proxy's address.
+- A request is answered only if it was sent to this computer's own address
+  or to a name you listed, and one that says it comes from another website is
+  refused. No website is given leave to call it. A page in your browser
+  cannot drive Greenhouse, by a name it points here or any other way.
+- Requests, uploads, sessions and connections are bounded in size and
+  number. A folder a client names has to be a full path without `..`, and
+  deleting removes a torrent's own files and nothing beside them.
+- It is a control port. It is not tied to the VPN interface and does not go
+  through the proxy. The port is `8073` unless you choose another, so
+  qBittorrent can keep its `8080`, and changing it does not restart the
+  engine. If the port is taken, Settings says so and the rest carries on.
 
 ---
 
@@ -403,6 +485,8 @@ pnpm preview:dev     # http://localhost:4173
                      # ?empty=1 first-run state · ?idle=1 no traffic · ?slow=1 slow start
                      # ?proxy=1 behind a proxy · ?proxy=only with nothing but the proxy
                      # ?limits=slow slow limits on · ?limits=clock on by a schedule
+                     # ?remote=on remote control listening · ?remote=lan for other devices too
+                     # ?remote=taken with its port in use
 ```
 
 `vite.preview.config.ts` aliases the Tauri APIs to mocks in `preview/mocks`, so
@@ -445,6 +529,13 @@ src-tauri/src/
   seeding.rs             seeding limits and upload totals
   speed.rs               the two pairs of speed limits, and the switch and schedule between them
   labels.rs              labels, and which torrent carries which
+  remote/                remote control: the qBittorrent Web API for other programs
+    mod.rs               its settings, and starting and stopping the listener
+    auth.rs              the password hash, sessions and the lockout
+    guard.rs             the cap on connections and on how long one may idle
+    http.rs              which requests are let in, and how forms are read
+    api.rs               each call, over the function the interface uses
+    tags.rs              the tags clients set
   activity.rs            the activity log
   background.rs          tray icon, running with the window closed, start at login
   activation.rs          raising the window with the desktop's activation token
@@ -453,9 +544,10 @@ preview/                 fixtures and API mocks for browser-based design work
 .github/workflows/       CI, and the packaging that runs on a release
 ```
 
-Settings live in `~/.config/greenhouse/settings.json`. Session state and a copy
-of each torrent's source file live in `~/.local/share/greenhouse/`. On Windows
-both live under `%APPDATA%\greenhouse`.
+Settings live in `~/.config/greenhouse/settings.json`, with the hash of the
+remote control password beside them. Session state and a copy of each
+torrent's source file live in `~/.local/share/greenhouse/`. On Windows both
+live under `%APPDATA%\greenhouse`.
 
 ---
 
@@ -483,6 +575,13 @@ written, which rules out spaces and a few characters such as `@`, `:`, `/`
 and `%`. Greenhouse refuses one when you type it and says which character. A
 proxy given as a bare IPv6 address cannot be used; give its host name or its
 IPv4 address.
+
+**Remote control is not all of qBittorrent, and is not encrypted.** It
+answers the calls that Sonarr, Radarr, Prowlarr, autobrr and cross-seed make,
+and not `sync/maindata`, RSS, search or the rest, so a phone app or web
+interface made for qBittorrent will mostly not work with it. Seeding limits
+set for one torrent by a client are not held. It speaks plain HTTP and has no
+TLS of its own, and other devices reach it over IPv4 only.
 
 **Speed limits are not set per torrent.** The two pairs of limits cover all
 torrents together. The engine cannot change one torrent's limit while it

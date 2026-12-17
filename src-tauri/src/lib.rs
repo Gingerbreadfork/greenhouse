@@ -11,6 +11,7 @@ mod graphics;
 mod labels;
 mod proxy;
 mod relocate;
+mod remote;
 mod resume;
 mod scrape;
 mod seeding;
@@ -129,6 +130,7 @@ pub fn run() {
             let unfinished_moves = supervisor::MoveJournal::load(paths.moving_file());
             let tracker_edits = trackeredit::EditJournal::load(paths.tracker_edits_file());
             let cwd = std::env::current_dir().unwrap_or_default();
+            let remote = remote::Remote::load(&paths);
 
             app.manage(AppState {
                 engine,
@@ -155,6 +157,7 @@ pub fn run() {
                 startup_warnings,
                 settings_problem,
                 launch_arguments: Mutex::new(launch_arguments(std::env::args().skip(1), &cwd)),
+                remote,
             });
 
             background::sync_tray(app.handle(), background::keeps_running(app.handle()));
@@ -169,6 +172,8 @@ pub fn run() {
             refresh_stale_blocklist(app.handle().clone());
             watch::spawn(app.handle().clone());
             feeds::spawn(app.handle().clone());
+            // A port that is taken is said in Settings, and nothing else stops.
+            tauri::async_runtime::block_on(remote::apply(app.handle()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -222,6 +227,8 @@ pub fn run() {
             commands::torrents_elsewhere,
             commands::speed_limits,
             commands::set_slow_limits,
+            commands::remote_status,
+            commands::set_remote_password,
         ])
         .build(tauri::generate_context!())
         .expect("error while starting Greenhouse")

@@ -67,6 +67,8 @@ pub struct Settings {
     pub blocklist_url: String,
     /// The SOCKS5 proxy outgoing connections go through, when it is on.
     pub proxy: crate::proxy::Proxy,
+    /// The listener other programs control Greenhouse through, when it is on.
+    pub remote: crate::remote::RemoteSettings,
 
     // Files
     pub incomplete_dir: String,
@@ -130,6 +132,7 @@ impl Default for Settings {
             bind_interface: String::new(),
             blocklist_url: String::new(),
             proxy: Default::default(),
+            remote: Default::default(),
             incomplete_dir: String::new(),
             watch_dir: String::new(),
             skip_types_enabled: true,
@@ -298,6 +301,16 @@ impl Paths {
     /// Whether the slow speed limits were left switched on.
     pub fn speed_file(&self) -> PathBuf {
         self.data_dir.join("speed-limits.json")
+    }
+
+    /// The remote control password, as a salted hash.
+    pub fn remote_password_file(&self) -> PathBuf {
+        self.config_dir.join("remote-password.json")
+    }
+
+    /// The tags remote clients have given torrents.
+    pub fn remote_tags_file(&self) -> PathBuf {
+        self.data_dir.join("remote-tags.json")
     }
 
     /// The downloaded copy of the peer blocklist the engine reads at launch.

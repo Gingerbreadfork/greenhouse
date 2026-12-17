@@ -16,6 +16,7 @@ import type {
   PlayResult,
   ProxySettings,
   ProxyTest,
+  RemoteStatus,
   SessionSummary,
   Settings,
   StagedInfo,
@@ -42,6 +43,10 @@ export const api = {
   speedLimits: () => invoke<LimitsStatus>('speed_limits'),
   /** Switches the slow limits on or off by hand. */
   setSlowLimits: (slow: boolean) => invoke<LimitsStatus>('set_slow_limits', { slow }),
+  remoteStatus: () => invoke<RemoteStatus>('remote_status'),
+  /** Sets the remote control password. It is kept as a hash and never read back. */
+  setRemotePassword: (password: string) =>
+    invoke<RemoteStatus>('set_remote_password', { password }),
   setLabel: (infoHashes: string[], label: string | null) =>
     invoke<number>('set_label', { infoHashes, label }),
   listTorrents: () => invoke<TorrentRow[]>('list_torrents'),
