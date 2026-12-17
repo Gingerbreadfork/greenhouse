@@ -1,5 +1,6 @@
 import pkg from '../../package.json';
 import {
+  UDP_OFF,
   activity,
   detail,
   feedStatus,
@@ -10,7 +11,13 @@ import {
   trackersOf
 } from '../fixtures';
 import { detailOf, pickFiles, piecesOf } from '../pieces';
-import type { TorrentRow, TrackerEdit } from '../../src/lib/types';
+import type {
+  ProxyInUse,
+  ProxySettings,
+  ProxyTest,
+  TorrentRow,
+  TrackerEdit
+} from '../../src/lib/types';
 
 const empty = typeof location !== 'undefined' && location.search.includes('empty');
 let live = empty ? [] : torrents.map((t) => ({ ...t }));
@@ -55,6 +62,91 @@ function setTrackers(id: number, list: string[]) {
       tracker_problem: gone ? null : problem
     };
   });
+}
+
+/** What the engine of the preview does about the proxy. */
+let proxyInUse: ProxyInUse = { active: false, only: false };
+
+const UDP_ONLY =
+  'it is only announced to UDP trackers, which are off while nothing but the proxy is used';
+
+/** The tracker problem a fixture torrent starts with. */
+const before = (t: TorrentRow) =>
+  torrents.find((row) => row.info_hash === t.info_hash)?.tracker_problem ?? null;
+
+/** Starts the engine of the preview again with these proxy settings. */
+function useProxy(proxy: ProxySettings) {
+  proxyInUse = { active: proxy.enabled, only: proxy.enabled && proxy.only };
+  state.session = {
+    ...state.session,
+    dht_nodes: proxyInUse.only ? null : session.dht_nodes,
+    listen_port: proxyInUse.only ? null : state.settings.listen_port || session.listen_port,
+    connect_tcp: proxyInUse.active ? 0 : session.connect_tcp,
+    connect_socks: proxyInUse.active ? session.connect_tcp : 0
+  };
+  live = live.map((t) => {
+    const list = trackersNow(t);
+    const running = t.has_metadata && (t.state === 'downloading' || t.state === 'seeding');
+    if (proxyInUse.only && running && list.length > 0 && list.every((url) => /^udp:/i.test(url))) {
+      return { ...t, tracker_problem: { kind: 'unused', message: UDP_ONLY, tracker: null } };
+    }
+    return t.tracker_problem?.kind === 'unused' ? { ...t, tracker_problem: before(t) } : t;
+  });
+}
+
+/** What the engine makes of proxy settings it is asked to save. */
+function checkProxy(proxy: ProxySettings) {
+  if (!proxy.enabled) return;
+  if (!proxy.host.trim()) throw new Error("Give the proxy's host name or address.");
+  if (!(proxy.port >= 1 && proxy.port <= 65535)) {
+    throw new Error("Give the proxy's port, from 1 to 65535.");
+  }
+  if ((proxy.username === '') !== (proxy.password === '')) {
+    const missing = proxy.username === '' ? 'username' : 'password';
+    throw new Error(
+      `A proxy login needs a ${missing} too. Leave both empty for a proxy without one.`
+    );
+  }
+  for (const [what, text] of [
+    ['username', proxy.username],
+    ['password', proxy.password]
+  ]) {
+    const awkward = /[\s"#%/:;<=>?@[\\\]^`{|}]/.exec(text);
+    if (awkward) {
+      const named = /\s/.test(awkward[0]) ? 'a space' : `the character ${awkward[0]}`;
+      throw new Error(
+        `The engine cannot send ${named} in a proxy ${what}. Use a ${what} without it.`
+      );
+    }
+  }
+}
+
+/** A test of a proxy, decided by what its address is called. */
+function tryProxy(proxy: ProxySettings): ProxyTest {
+  const failed = (status: ProxyTest['status']): ProxyTest => ({
+    status,
+    asked_for_login: status.startsWith('login'),
+    ms: null
+  });
+  const host = proxy.host.toLowerCase();
+  const hasLogin = proxy.username !== '' || proxy.password !== '';
+  if (host.includes('missing')) return failed('not_found');
+  if (host.includes('refused')) return failed('refused');
+  if (host.includes('silent')) return failed('no_reply');
+  if (host.includes('web')) return failed('not_socks');
+  if (host.includes('locked') && !hasLogin) return failed('login_needed');
+  if (proxy.password === 'wrong') return failed('login_refused');
+  return { status: 'ok', asked_for_login: hasLogin && host.includes('locked'), ms: 23 };
+}
+
+const proxyQuery =
+  typeof location !== 'undefined' ? new URLSearchParams(location.search).get('proxy') : null;
+if (proxyQuery !== null) {
+  state.settings = {
+    ...state.settings,
+    proxy: { ...state.settings.proxy, enabled: true, host: '127.0.0.1', port: 9050, only: proxyQuery === 'only' }
+  };
+  useProxy(state.settings.proxy);
 }
 
 const isTrackerAddress = (text: string) =>
@@ -121,7 +213,9 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         settings_file: '/home/you/.config/greenhouse/settings.json',
         data_dir: '/home/you/.local/share/greenhouse',
         platform: 'linux',
-        bound_interface: null,
+        bound_interface: proxyInUse.only ? 'lo' : null,
+        proxy: proxyInUse,
+        proxy_only_supported: true,
         warnings: [],
         settings_problem: null,
         self_updates: true
@@ -161,8 +255,10 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
       return undefined as T;
     case 'restart_engine':
       await delay(1200);
+      useProxy(state.settings.proxy);
       return {
-        bound_interface: state.settings.bind_interface || null,
+        bound_interface: proxyInUse.only ? 'lo' : state.settings.bind_interface || null,
+        proxy: proxyInUse,
         blocklist_active: Boolean(state.settings.blocklist_url),
         warnings: []
       } as T;
@@ -175,6 +271,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         { name: 'wlan0', up: false }
       ] as T;
     case 'save_settings': {
+      checkProxy(args?.next.proxy);
       state.settings = args?.next;
       // A label that is gone is taken off its torrents, as the engine does.
       const kept = new Set(state.settings.labels.map((label) => label.id));
@@ -200,7 +297,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         id: row.id,
         ...detailOf(row),
         trackers,
-        tracker_status: statusesOf(row, trackers, counted.has(row.id))
+        tracker_status: statusesOf(row, trackers, counted.has(row.id), proxyInUse.only)
       } as T;
     }
     case 'scrape_trackers': {
@@ -208,7 +305,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
       if (!row) throw new Error('that torrent is no longer in the session');
       if (!counted.has(row.id) || args?.force) await delay(900);
       counted.add(row.id);
-      return statusesOf(row, trackersNow(row), true) as T;
+      return statusesOf(row, trackersNow(row), true, proxyInUse.only) as T;
     }
     case 'preview_tracker_edit': {
       const edit = args?.edit as TrackerEdit;
@@ -389,6 +486,10 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
     }
     case 'test_notification':
       return undefined as T;
+    case 'test_proxy':
+      checkProxy({ ...args?.proxy, enabled: true });
+      await delay(700);
+      return tryProxy(args?.proxy) as T;
     case 'torrent_action':
       if (args?.action === 'delete' || args?.action === 'forget') {
         live = live.filter((t) => t.id !== args?.id);
@@ -414,6 +515,9 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
       return (args?.trackers as string[]).map((url, i) => {
         if (/^wss?:/i.test(url)) {
           return { url, status: 'skipped', ms: null, reason: 'WebSocket trackers are not checked' };
+        }
+        if (proxyInUse.only && /^udp:/i.test(url)) {
+          return { url, status: 'skipped', ms: null, reason: UDP_OFF };
         }
         // A fixed few miss, so the preview looks the same on every run.
         if (i % 4 === 2) {

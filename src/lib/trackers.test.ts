@@ -5,6 +5,7 @@ import {
   editSummary,
   healthSummary,
   parseTrackerBlob,
+  problemAdvice,
   problemLabel,
   problemText,
   statusText,
@@ -135,6 +136,22 @@ describe('tracker problems', () => {
     };
     expect(problemLabel(all)).toBe('no tracker answering');
     expect(problemText(all)).toBe('None of its 3 trackers answered');
+  });
+});
+
+describe('a torrent with no tracker it may use', () => {
+  it('is told what leaves its trackers out, and what to do about it', () => {
+    const unused = {
+      kind: 'unused' as const,
+      message:
+        'it is only announced to UDP trackers, which are off while nothing but the proxy is used',
+      tracker: null
+    };
+    expect(problemLabel(unused)).toBe('no usable tracker');
+    expect(problemText(unused)).toBe(
+      'It is only announced to UDP trackers, which are off while nothing but the proxy is used'
+    );
+    expect(problemAdvice(unused)).toMatch(/HTTP tracker/);
   });
 });
 

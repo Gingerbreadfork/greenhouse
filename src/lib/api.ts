@@ -13,6 +13,8 @@ import type {
   MoveStarted,
   NetInterface,
   PlayResult,
+  ProxySettings,
+  ProxyTest,
   SessionSummary,
   Settings,
   StagedInfo,
@@ -76,6 +78,8 @@ export const api = {
 
   parseTrackers: (blob: string) => invoke<string[]>('parse_trackers', { blob }),
   testNotification: () => invoke<void>('test_notification'),
+  /** Tries a proxy as it is filled in. It is not asked to connect anywhere. */
+  testProxy: (proxy: ProxySettings) => invoke<ProxyTest>('test_proxy', { proxy }),
   fetchTrackerList: (url: string) => invoke<string[]>('fetch_tracker_list', { url }),
   checkTrackers: (trackers: string[]) =>
     invoke<TrackerHealth[]>('check_trackers', { trackers }),

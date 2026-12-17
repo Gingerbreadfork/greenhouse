@@ -100,11 +100,13 @@ export function uniqueTrackers(...lists: string[][]): string[] {
 export function problemLabel(problem: TrackerProblem): string {
   if (problem.kind === 'unregistered') return 'not registered';
   if (problem.kind === 'rejected') return 'tracker refused';
+  if (problem.kind === 'unused') return 'no usable tracker';
   return problem.tracker ? 'tracker not answering' : 'no tracker answering';
 }
 
 /** A tracker problem in full, with the tracker's message as it gave it. */
 export function problemText(problem: TrackerProblem): string {
+  if (problem.kind === 'unused') return sentence(problem.message);
   if (problem.kind === 'unreachable') {
     return problem.tracker
       ? `${problem.tracker} does not answer: ${problem.message}`
@@ -120,6 +122,9 @@ export function problemAdvice(problem: TrackerProblem): string {
   }
   if (problem.kind === 'rejected') {
     return 'The tracker turned the announce down. Until it accepts one, it sends no peers.';
+  }
+  if (problem.kind === 'unused') {
+    return 'Give it an HTTP tracker, or turn off "Use nothing but the proxy" in Settings.';
   }
   return 'When this shows on many torrents at once, look at the connection before the trackers.';
 }

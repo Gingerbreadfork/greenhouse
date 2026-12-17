@@ -47,8 +47,11 @@ export interface TorrentRow {
 
 /** What stands between a running torrent and its trackers. */
 export interface TrackerProblem {
-  /** The tracker does not know it, turned it down for another reason, or none answered. */
-  kind: 'unregistered' | 'rejected' | 'unreachable';
+  /**
+   * The tracker does not know it, turned it down for another reason, none
+   * answered, or none of them is one that may be used.
+   */
+  kind: 'unregistered' | 'rejected' | 'unreachable' | 'unused';
   /** The tracker's own words, or what happened when none answered. */
   message: string;
   /** The host of the tracker it is about, when it is about one. */
@@ -89,6 +92,8 @@ export interface SessionSummary {
   blocked_outgoing: number;
   connect_tcp: number;
   connect_utp: number;
+  /** Connections made through the proxy. */
+  connect_socks: number;
   connect_errors: number;
 }
 
@@ -168,6 +173,44 @@ export interface TrackerHealth {
   reason: string | null;
 }
 
+/** The SOCKS5 proxy outgoing connections go through, when it is on. */
+export interface ProxySettings {
+  enabled: boolean;
+  host: string;
+  port: number;
+  /** Empty, with the password, for a proxy that asks for neither. */
+  username: string;
+  password: string;
+  /** Turn off everything that would go around the proxy. */
+  only: boolean;
+}
+
+/** What the running engine does about the proxy. */
+export interface ProxyInUse {
+  /** Outgoing connections go through a proxy. */
+  active: boolean;
+  /** Everything that would go around it is off. */
+  only: boolean;
+}
+
+/** What a proxy did when it was tried. */
+export interface ProxyTest {
+  status:
+    | 'ok'
+    | 'not_found'
+    | 'refused'
+    | 'unreachable'
+    | 'no_reply'
+    | 'not_socks'
+    | 'login_refused'
+    | 'login_needed'
+    | 'login_unsupported';
+  /** Whether it asked for the username and password before saying yes. */
+  asked_for_login: boolean;
+  /** How long it took to say yes, in milliseconds. */
+  ms: number | null;
+}
+
 export interface Settings {
   download_dir: string;
   start_paused: boolean;
@@ -186,6 +229,7 @@ export interface Settings {
   peer_limit_per_torrent: number;
   bind_interface: string;
   blocklist_url: string;
+  proxy: ProxySettings;
   incomplete_dir: string;
   watch_dir: string;
   skip_types_enabled: boolean;
@@ -223,6 +267,9 @@ export interface Bootstrap {
   platform: string;
   /** The interface traffic is tied to for this run, if any. */
   bound_interface: string | null;
+  proxy: ProxyInUse;
+  /** Whether this system can turn off everything that goes around a proxy. */
+  proxy_only_supported: boolean;
   warnings: string[];
   /** Why the saved settings were not used, when they could not be read. */
   settings_problem: string | null;
@@ -304,6 +351,7 @@ export interface BlocklistStatus {
 
 export interface EngineInfo {
   bound_interface: string | null;
+  proxy: ProxyInUse;
   blocklist_active: boolean;
   warnings: string[];
 }

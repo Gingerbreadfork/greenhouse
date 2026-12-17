@@ -59,6 +59,8 @@ pub struct Settings {
     pub bind_interface: String,
     /// Where the peer blocklist comes from. Empty means no blocklist.
     pub blocklist_url: String,
+    /// The SOCKS5 proxy outgoing connections go through, when it is on.
+    pub proxy: crate::proxy::Proxy,
 
     // Files
     pub incomplete_dir: String,
@@ -118,6 +120,7 @@ impl Default for Settings {
             peer_limit_per_torrent: 0,
             bind_interface: String::new(),
             blocklist_url: String::new(),
+            proxy: Default::default(),
             incomplete_dir: String::new(),
             watch_dir: String::new(),
             skip_types_enabled: true,
@@ -676,6 +679,42 @@ mod tests {
         assert!(read.labels.is_empty());
         assert!(read.sidebar_folded.is_empty());
         assert_eq!(read.feeds[0].label, "");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn settings_saved_before_the_proxy_existed_load_with_it_off() {
+        let dir = std::env::temp_dir().join(format!("gh-settings-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let old = r#"{ "download_dir": "/films", "listen_port": 4242, "bind_interface": "wg0" }"#;
+        std::fs::write(&file, old).unwrap();
+
+        let (read, note) = load(&file);
+        assert_eq!(note, None);
+        assert_eq!(read.proxy, crate::proxy::Proxy::default());
+        assert!(!read.proxy.enabled && !read.proxy.only);
+        assert_eq!((read.listen_port, read.bind_interface.as_str()), (4242, "wg0"));
+
+        // A proxy that was only half written keeps what it has.
+        let partial = r#"{ "proxy": { "enabled": true, "host": "10.8.0.1" } }"#;
+        std::fs::write(&file, partial).unwrap();
+        let (read, note) = load(&file);
+        assert_eq!(note, None);
+        assert_eq!((read.proxy.host.as_str(), read.proxy.port), ("10.8.0.1", 1080));
+        assert!(read.proxy.enabled && read.proxy.password.is_empty());
+
+        let proxy = crate::proxy::Proxy {
+            enabled: true,
+            host: "proxy.example".into(),
+            port: 9050,
+            username: "ada".into(),
+            password: "s3cret".into(),
+            only: true,
+        };
+        let saved = Settings { proxy, ..Default::default() };
+        save(&file, &saved).unwrap();
+        assert_eq!(load(&file).0.proxy, saved.proxy);
         std::fs::remove_dir_all(&dir).ok();
     }
 

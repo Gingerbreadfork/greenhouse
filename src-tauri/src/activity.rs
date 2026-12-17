@@ -62,7 +62,8 @@ impl ActivityLog {
     }
 }
 
-/// Writes an entry and tells the window about it.
+/// Writes an entry and tells the window about it. A proxy login the engine
+/// quoted in an error is left out.
 pub fn record<R: Runtime>(
     app: &tauri::AppHandle<R>,
     kind: &str,
@@ -76,7 +77,7 @@ pub fn record<R: Runtime>(
             .as_secs(),
         kind: kind.to_string(),
         title: title.into(),
-        detail,
+        detail: detail.map(|detail| crate::proxy::scrub(&detail)),
     };
     app.state::<AppState>().activity.lock().push(entry.clone());
     let _ = app.emit("greenhouse://activity", entry);

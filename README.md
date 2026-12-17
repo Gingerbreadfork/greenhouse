@@ -50,8 +50,8 @@ torrents first and it applies to just those.
 from source* refetches it.
 
 **See which still answer.** *Check trackers* asks every tracker in a pack
-whether it is there, over the same network interface your torrents use, and
-shows which answered and how quickly. The ones that did not can be removed in
+whether it is there, over the same network interface your torrents use or
+through your proxy, and shows which answered and how quickly. The ones that did not can be removed in
 one click, though a single miss may only be a busy tracker, so that is left to
 you.
 
@@ -64,8 +64,8 @@ torrent with how its last announce went: working, turned down in the tracker's
 own words, no answer and why, or not tried yet, and when. Opening the tab also
 asks each tracker how many seeders and leechers it counts. That is a scrape,
 which registers nothing with the tracker. It is sent only when you open the
-tab or ask again, over the network interface your torrents use, and a tracker
-that keeps no counts simply shows none.
+tab or ask again, over the network interface your torrents use or through your
+proxy, and a tracker that keeps no counts simply shows none.
 
 **Find the torrents in trouble.** A torrent none of whose trackers work, because
 they turned it down or did not answer, carries a small mark in the list with
@@ -240,7 +240,24 @@ turns away.
 
 **VPN kill switch.** On Linux, tie Greenhouse to one network interface and
 torrent traffic never falls back to your normal connection. If that interface
-is missing at launch, traffic is blocked rather than rerouted.
+is missing at launch, traffic is blocked rather than rerouted. Connections
+through a proxy are the exception: they are not tied to the interface.
+
+**SOCKS5 proxy.** Give Greenhouse a SOCKS5 proxy, with a username and password
+if it asks for them, and connections out to peers and to HTTP trackers go
+through it. So do feeds, tracker lists, the blocklist download and the checks
+of HTTP trackers. *Test* tries the proxy from your machine and tells you
+whether it answered, refused the connection, turned the login down or is not
+a SOCKS5 proxy at all. UDP trackers, DHT, local peer discovery and incoming
+connections do not go through it, and names are looked up on your machine.
+Settings says so beside the switch.
+
+On Linux, *Use nothing but the proxy* turns the rest off: no DHT, no local
+peer discovery, no UPnP, no listening port, and UDP trackers are left out and
+shown as not used. Peers then come from HTTP trackers alone, so a torrent
+whose trackers are all UDP is marked in the list instead of stalling quietly,
+and a magnet link needs an HTTP tracker to get started. Nothing is taken off a
+torrent: turn the switch off and its UDP trackers are in use again.
 
 **In the background.** Let Greenhouse keep running when you close its window,
 with a tray icon where the desktop shows one, and start it quietly at login.
@@ -366,6 +383,7 @@ engine and no network. This is how the design was built and reviewed.
 ```bash
 pnpm preview:dev     # http://localhost:4173
                      # ?empty=1 first-run state · ?idle=1 no traffic · ?slow=1 slow start
+                     # ?proxy=1 behind a proxy · ?proxy=only with nothing but the proxy
 ```
 
 `vite.preview.config.ts` aliases the Tauri APIs to mocks in `preview/mocks`, so
@@ -402,6 +420,7 @@ src-tauri/src/
   announces.rs           how the engine's own announces went, read from its log
   scrape.rs              asking a tracker for seeder and leecher counts
   trackeredit.rs         rewriting or removing a tracker across torrents
+  proxy.rs               the SOCKS5 proxy: its address, and the test that it answers
   feeds.rs, watch.rs     feeds and the watch folder
   stream.rs              the local server players stream unfinished files from
   seeding.rs             seeding limits and upload totals
@@ -428,6 +447,22 @@ offer a setting that would pretend otherwise. You can choose between TCP and
 uTP, which is a real connection-level choice, but it is not encryption. If your
 ISP or tracker requires encrypted peer connections, Greenhouse is not the right
 client for you yet.
+
+**A proxy does not carry everything.** A SOCKS5 proxy takes the connections
+Greenhouse makes over TCP, which is peers and HTTP trackers. The engine cannot
+send UDP through one, so UDP trackers, DHT and local peer discovery go out
+directly, and incoming connections arrive at your own address as they always
+did. Host names, the proxy's and the trackers', are looked up by your
+machine's own resolver and not by the proxy. *Use nothing but the proxy*
+closes all of that except the name lookups, and only on Linux: on Windows
+there is no way to hold UDP trackers back, so the switch is not offered.
+Looking for a new version of Greenhouse never goes through the proxy.
+
+A proxy username or password has to be one the engine can send as it is
+written, which rules out spaces and a few characters such as `@`, `:`, `/`
+and `%`. Greenhouse refuses one when you type it and says which character. A
+proxy given as a bare IPv6 address cannot be used; give its host name or its
+IPv4 address.
 
 ---
 

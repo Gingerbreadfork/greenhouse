@@ -212,7 +212,8 @@
             {/if}
             {#if preview.bare > 0}
               <span class="flag">
-                {plural(preview.bare, 'torrent')} would be left with no tracker and rely on DHT.
+                {plural(preview.bare, 'torrent')} would be left with no tracker
+                {store.proxy.only ? 'and, with DHT off, no way to find peers.' : 'and rely on DHT.'}
               </span>
             {/if}
           </p>

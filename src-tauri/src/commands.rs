@@ -16,6 +16,7 @@ use crate::background;
 use crate::engine::{self, SessionSummary, TorrentDetail, TorrentRow};
 use crate::feeds::{self, FeedStatus, FeedsState};
 use crate::labels;
+use crate::proxy;
 use crate::relocate;
 use crate::resume;
 use crate::scrape;
@@ -179,8 +180,9 @@ impl StagedInfo {
 
 type CmdResult<T> = Result<T, String>;
 
+/// An error as text to show, without a proxy login the engine may quote.
 fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+    proxy::scrub(&e.to_string())
 }
 
 #[derive(Serialize)]
@@ -192,6 +194,10 @@ pub struct Bootstrap {
     /// The operating system, as Rust names it: "linux", "windows" or "macos".
     pub platform: &'static str,
     pub bound_interface: Option<String>,
+    /// What the running engine does about the proxy.
+    pub proxy: proxy::InUse,
+    /// Whether this system can turn off everything that goes around a proxy.
+    pub proxy_only_supported: bool,
     pub warnings: Vec<String>,
     /// Why the saved settings were not used, when they could not be read.
     pub settings_problem: Option<String>,
@@ -214,6 +220,8 @@ pub fn bootstrap(state: tauri::State<'_, AppState>) -> Bootstrap {
             .into_owned(),
         platform: std::env::consts::OS,
         bound_interface: state.engine.get().bound_interface.clone(),
+        proxy: proxy::InUse::of(state.engine.get().proxy.as_ref()),
+        proxy_only_supported: proxy::ONLY_SUPPORTED,
         warnings: state.startup_warnings.clone(),
         settings_problem: state.settings_problem.clone(),
         self_updates: crate::flatpak::app_id().is_none(),
@@ -251,6 +259,7 @@ pub fn quit(app: tauri::AppHandle) {
 
 /// Checks settings before they are saved and puts their labels in order.
 fn tidy_settings(next: &mut Settings) -> CmdResult<()> {
+    next.proxy.tidy()?;
     feeds::validate(&next.feeds)?;
     labels::tidy(&mut next.labels)?;
     for feed in &mut next.feeds {
@@ -321,7 +330,7 @@ pub fn list_torrents(state: tauri::State<'_, AppState>) -> Vec<TorrentRow> {
 
 /// The torrent list, with upload figures that carry across restarts.
 pub fn rows_with_totals(state: &AppState) -> Vec<TorrentRow> {
-    let mut rows = engine::collect_rows(&state.session());
+    let mut rows = engine::rows_of(&state.engine.get());
     let away: Vec<TorrentRow> = state
         .moving
         .lock()
@@ -355,7 +364,8 @@ pub fn session_stats(state: tauri::State<'_, AppState>) -> SessionSummary {
 
 #[tauri::command(async)]
 pub fn torrent_detail(state: tauri::State<'_, AppState>, id: usize) -> CmdResult<TorrentDetail> {
-    engine::torrent_detail(&state.api(), &state.paths, id).map_err(err)
+    let running = state.engine.get();
+    engine::torrent_detail(&running.api, &state.paths, id, running.proxy_only()).map_err(err)
 }
 
 #[tauri::command(async)]
@@ -557,6 +567,8 @@ pub async fn refresh_blocklist(state: tauri::State<'_, AppState>) -> CmdResult<B
 #[derive(Serialize)]
 pub struct EngineInfo {
     pub bound_interface: Option<String>,
+    /// What the engine now does about the proxy.
+    pub proxy: proxy::InUse,
     pub blocklist_active: bool,
     pub warnings: Vec<String>,
 }
@@ -634,6 +646,7 @@ where
     let running = state.engine.get();
     Ok(EngineInfo {
         bound_interface: running.bound_interface.clone(),
+        proxy: proxy::InUse::of(running.proxy.as_ref()),
         blocklist_active: running.blocklist_active,
         warnings,
     })
@@ -1755,15 +1768,36 @@ pub async fn fetch_tracker_list(
     Ok(list)
 }
 
-/// Asks each tracker whether it is there, over the interface torrents use.
+/// Asks each tracker whether it is there, the way torrents would reach it:
+/// HTTP through the proxy when there is one, and the rest over the interface
+/// torrents use. UDP trackers are left alone while only the proxy is used.
 #[tauri::command]
 pub async fn check_trackers(
     state: tauri::State<'_, AppState>,
     trackers: Vec<String>,
 ) -> CmdResult<Vec<TrackerHealth>> {
-    let running = state.engine.get();
-    let (http, device) = (running.http.clone(), running.bound_interface.clone());
-    Ok(trackercheck::check_all(http, device, trackers, trackercheck::BUDGET).await)
+    Ok(check_trackers_inner(&state.engine.get(), trackers, trackercheck::BUDGET).await)
+}
+
+async fn check_trackers_inner(
+    running: &engine::Running,
+    trackers: Vec<String>,
+    budget: Duration,
+) -> Vec<TrackerHealth> {
+    let http = running.http.clone();
+    if running.proxy_only() {
+        return trackercheck::check_without_udp(http, trackers, budget).await;
+    }
+    trackercheck::check_all(http, running.bound_interface.clone(), trackers, budget).await
+}
+
+/// Tries the proxy as it is filled in, saved or not: connects, greets it and
+/// logs in. It is not asked to connect anywhere.
+#[tauri::command]
+pub async fn test_proxy(mut proxy: proxy::Proxy) -> CmdResult<proxy::ProxyTest> {
+    proxy.enabled = true;
+    proxy.tidy()?;
+    Ok(proxy::test(&proxy, proxy::TEST_BUDGET).await)
 }
 
 #[derive(Serialize)]
@@ -2103,9 +2137,10 @@ fn in_session(state: &AppState, info_hash: &str) -> bool {
 /// How long a tracker's counts stand before it is asked for them again.
 const COUNTS_STAND: Duration = Duration::from_secs(5 * 60);
 
-/// Asks a torrent's trackers how many seeders and leechers they count, over
-/// the interface torrents use, and lists every tracker with what is known of
-/// it. Ones asked a moment ago are not asked again unless `force` says so.
+/// Asks a torrent's trackers how many seeders and leechers they count, the
+/// way torrents would reach them, and lists every tracker with what is known
+/// of it. Ones asked a moment ago are not asked again unless `force` says so,
+/// and UDP ones are not asked while only the proxy is used.
 #[tauri::command]
 pub async fn scrape_trackers(
     state: tauri::State<'_, AppState>,
@@ -2134,15 +2169,17 @@ async fn scrape_trackers_inner(
         let asked = known.get(tracker).and_then(|k| k.scrape);
         asked.is_some_and(|s| now.saturating_sub(s.at) < COUNTS_STAND.as_secs())
     };
+    let running = state.engine.get();
+    let udp_off = running.proxy_only();
     let due: Vec<String> = handle
         .shared()
         .trackers
         .iter()
         .map(|tracker| tracker.to_string())
-        .filter(|tracker| announces::can_announce(tracker) && (force || !fresh(tracker)))
+        .filter(|tracker| announces::can_announce(tracker) && !(udp_off && announces::is_udp(tracker)))
+        .filter(|tracker| force || !fresh(tracker))
         .collect();
     if !due.is_empty() {
-        let running = state.engine.get();
         let (http, device) = (running.http.clone(), running.bound_interface.clone());
         let counts = scrape::scrape_all(http, device, due.clone(), info_hash.0, budget).await;
         for (tracker, counts) in due.iter().zip(counts) {
@@ -2155,7 +2192,7 @@ async fn scrape_trackers_inner(
             announces::forget(&hash);
         }
     }
-    Ok(engine::tracker_statuses(&handle))
+    Ok(engine::tracker_statuses(&handle, udp_off))
 }
 
 /// A torrent an edit matched but cannot or could not be made to.
@@ -3012,6 +3049,8 @@ mod tests {
             engine::Engine {
                 session,
                 bound_interface: None,
+                proxy: None,
+                http: Default::default(),
                 blocklist_active: false,
                 blocklist_loaded: None,
                 warnings: vec![],
@@ -3550,6 +3589,8 @@ mod tests {
         Ok(engine::Engine {
             session,
             bound_interface: Some(format!("port-{}", settings.listen_port)),
+            proxy: None,
+            http: Default::default(),
             blocklist_active: false,
             blocklist_loaded: None,
             warnings: vec![],
@@ -4401,7 +4442,7 @@ mod tests {
             let id = add_file_with_defaults(&state, "a".into(), torrent).await.unwrap().id.unwrap();
 
             let size = |state: &AppState| {
-                engine::torrent_detail(&state.api(), &state.paths, id).unwrap().piece_size
+                engine::torrent_detail(&state.api(), &state.paths, id, false).unwrap().piece_size
             };
             assert_eq!(size(&state), u64::from(length));
 
@@ -5262,6 +5303,8 @@ mod tests {
         Ok(engine::Engine {
             session,
             bound_interface: None,
+            proxy: None,
+            http: Default::default(),
             blocklist_active: false,
             blocklist_loaded: None,
             warnings: vec![],
@@ -6110,12 +6153,12 @@ mod tests {
             let build = |settings: Settings| resuming_engine(root.clone(), settings);
             restart_engine_with(app.handle(), &state, build).await.unwrap();
             let handle = state.session().get(id.into()).unwrap();
-            assert_eq!(of(&engine::tracker_statuses(&handle), &tracker).seeders, Some(12));
+            assert_eq!(of(&engine::tracker_statuses(&handle, false), &tracker).seeders, Some(12));
 
             let extra = "udp://127.0.0.1:1/announce";
             let applied = apply_trackers_inner(&state, id, vec![extra.into()], false).await.unwrap();
             let handle = state.session().get(applied.id.into()).unwrap();
-            let listed = engine::tracker_statuses(&handle);
+            let listed = engine::tracker_statuses(&handle, false);
             assert_eq!(of(&listed, &tracker).seeders, Some(12));
             assert_eq!(of(&listed, extra).seeders, None);
 
@@ -6178,7 +6221,7 @@ mod tests {
             torrent_action(app.state(), id, "pause".into()).await.unwrap();
             row_when(&state, &troubled, |row| row.stopped && row.tracker_problem.is_none()).await;
             let handle = state.session().get(id.into()).unwrap();
-            assert_eq!(engine::tracker_statuses(&handle)[0].status, "rejected");
+            assert_eq!(engine::tracker_statuses(&handle, false)[0].status, "rejected");
             torrent_action(app.state(), id, "start".into()).await.unwrap();
             row_when(&state, &troubled, |row| row.tracker_problem.is_some()).await;
 
@@ -6273,5 +6316,159 @@ mod tests {
                 "failed": [{ "name": "a", "reason": "b" }]
             })
         );
+    }
+
+    /// Puts the engine of a test app behind a proxy, with nothing else in
+    /// use, as Greenhouse sees it. The engine itself stays as it was.
+    fn behind_proxy(state: &AppState, settings: proxy::Proxy) {
+        let route = proxy::Route { only: true, ..proxy::route(&settings).unwrap().0.unwrap() };
+        let http = reqwest::Client::builder().proxy(route.http.clone()).build().unwrap();
+        let running = state.engine.get();
+        let engine = engine::Engine {
+            session: running.session.clone(),
+            bound_interface: None,
+            proxy: Some(route),
+            http,
+            blocklist_active: false,
+            blocklist_loaded: None,
+            warnings: vec![],
+        };
+        state.engine.set(engine::Running::new(engine, running.applied.clone()));
+    }
+
+    /// With nothing but the proxy in use, Greenhouse sends nothing of its own
+    /// to a UDP tracker and says the tracker is left out, not that it failed.
+    /// The tracker stays on the torrent for when the switch is turned off.
+    #[test]
+    fn udp_trackers_are_left_alone_while_nothing_but_the_proxy_is_used() {
+        tauri::async_runtime::block_on(async {
+            announces::listen();
+            let app = test_app("proxy-only", false).await;
+            let state = app.state::<AppState>();
+            let (socks, asked) = proxy::fake::socks(None).await;
+            behind_proxy(&state, proxy::fake::settings(socks, None));
+            let (http, scraped) = counting_tracker(COUNTS).await;
+            let listening = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+            listening.set_nonblocking(true).unwrap();
+            let udp = format!("udp://{}/announce", listening.local_addr().unwrap());
+            let quick = Duration::from_secs(2);
+
+            state.settings.write().start_paused = true;
+            let id = add_tracked(&state, "behind", &[&http, &udp], false).await;
+
+            let listed = scrape_trackers_inner(&state, id, true, quick).await.unwrap();
+            let of = |url: &str| listed.iter().find(|s| s.url == url).cloned().unwrap();
+            assert_eq!(of(&udp).status, "unused");
+            assert_eq!(of(&udp).message.as_deref(), Some(announces::UDP_OFF));
+            assert_eq!((of(&udp).seeders, of(&udp).counted_at), (None, None));
+            assert_eq!((of(&http).status, of(&http).seeders), ("waiting", Some(12)));
+            assert_eq!(*scraped.lock(), ["/scrape"]);
+
+            let both = vec![udp.clone(), http.clone()];
+            let health = check_trackers_inner(&state.engine.get(), both, quick).await;
+            assert_eq!((health[0].status, health[1].status), ("skipped", "answered"));
+            assert_eq!(health[0].reason.as_deref(), Some(announces::UDP_OFF));
+
+            // Both requests went through the proxy, and the UDP tracker heard nothing.
+            let place = http.trim_start_matches("http://").trim_end_matches("/announce");
+            assert_eq!(*asked.lock(), [place, place]);
+            assert!(listening.recv_from(&mut [0u8; 64]).is_err());
+
+            let running = state.engine.get();
+            let detail = engine::torrent_detail(&running.api, &state.paths, id, running.proxy_only());
+            let shown = detail.unwrap().tracker_status;
+            assert_eq!(shown.iter().find(|s| s.url == udp).unwrap().status, "unused");
+            assert!(trackers_of(&state, id).contains(&udp));
+
+            // Running with no tracker but UDP ones, it has none it can use.
+            state.settings.write().start_paused = false;
+            let lone = add_tracked(&state, "udp-only", &["udp://127.0.0.1:1/announce"], false).await;
+            let hash = state.session().get(lone.into()).unwrap().info_hash().as_string();
+            let row = row_when(&state, &hash, |row| row.tracker_problem.is_some()).await;
+            let problem = row.tracker_problem.unwrap();
+            assert_eq!((problem.kind, problem.tracker), (announces::ProblemKind::Unused, None));
+        });
+    }
+
+    #[test]
+    fn proxy_settings_are_checked_before_they_are_saved() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("proxy-save", false).await;
+            let state = app.state::<AppState>();
+            std::fs::create_dir_all(&state.paths.config_dir).unwrap();
+            let mut next = state.settings.read().clone();
+
+            next.proxy = proxy::Proxy { enabled: true, ..Default::default() };
+            let refused = store_settings(&state, next.clone()).unwrap_err();
+            assert!(refused.contains("host name"), "{refused}");
+            assert!(!state.settings.read().proxy.enabled);
+
+            next.proxy.host = " proxy.example ".into();
+            next.proxy.username = "ada".into();
+            next.proxy.password = "p@ss".into();
+            let refused = store_settings(&state, next.clone()).unwrap_err();
+            assert!(refused.contains("the character @") && !refused.contains("p@ss"), "{refused}");
+
+            next.proxy.password = "s3cret".into();
+            let saved = store_settings(&state, next).unwrap();
+            assert_eq!(saved.proxy.host, "proxy.example");
+            assert_eq!(settings::load(&state.paths.settings_file()).0.proxy, saved.proxy);
+        });
+    }
+
+    #[test]
+    fn a_proxy_is_tried_as_it_is_filled_in() {
+        tauri::async_runtime::block_on(async {
+            let (socks, asked) = proxy::fake::socks(Some(("ada", "s3cret"))).await;
+            // Not switched on yet, and with a space typed after the host.
+            let mut typed = proxy::fake::settings(socks, Some(("ada", "s3cret")));
+            typed.enabled = false;
+            typed.host.push(' ');
+
+            let passed = test_proxy(typed.clone()).await.unwrap();
+            assert_eq!((passed.status, passed.asked_for_login), ("ok", true));
+            typed.password = "guess".into();
+            assert_eq!(test_proxy(typed).await.unwrap().status, "login_refused");
+            assert_eq!(*asked.lock(), [proxy::fake::LOGIN_REFUSED]);
+
+            let empty = test_proxy(proxy::Proxy::default()).await.unwrap_err();
+            assert!(empty.contains("host name"), "{empty}");
+        });
+    }
+
+    /// No error shown or kept carries the login of a proxy address.
+    #[test]
+    fn a_proxy_login_is_kept_out_of_errors_and_the_activity_log() {
+        let said = "error parsing proxy url socks5://ada:s3cret@proxy.example:1080";
+        assert_eq!(err(said), "error parsing proxy url socks5://proxy.example:1080");
+
+        tauri::async_runtime::block_on(async {
+            let app = test_app("proxy-log", false).await;
+            let state = app.state::<AppState>();
+            activity::record(app.handle(), "failed", "A torrent", Some(said.into()));
+            let kept = state.activity.lock().list();
+            assert_eq!(
+                kept[0].detail.as_deref(),
+                Some("error parsing proxy url socks5://proxy.example:1080")
+            );
+        });
+    }
+
+    /// What the window is told about the proxy is read by `ProxyInUse` in
+    /// `src/lib/types.ts`.
+    #[test]
+    fn the_proxy_in_use_reports_in_the_agreed_shape() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("proxy-shape", false).await;
+            let state = app.state::<AppState>();
+            let told = serde_json::to_value(bootstrap(app.state())).unwrap();
+            assert_eq!(told["proxy"], serde_json::json!({ "active": false, "only": false }));
+            assert_eq!(told["proxy_only_supported"], cfg!(target_os = "linux"));
+
+            let on = proxy::Proxy { enabled: true, host: "proxy.example".into(), ..Default::default() };
+            behind_proxy(&state, on);
+            let told = serde_json::to_value(bootstrap(app.state())).unwrap();
+            assert_eq!(told["proxy"], serde_json::json!({ "active": true, "only": true }));
+        });
     }
 }

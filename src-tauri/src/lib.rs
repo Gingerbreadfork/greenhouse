@@ -9,6 +9,7 @@ mod feeds;
 mod flatpak;
 mod graphics;
 mod labels;
+mod proxy;
 mod relocate;
 mod resume;
 mod scrape;
@@ -195,6 +196,7 @@ pub fn run() {
             commands::commit_staged,
             commands::parse_trackers,
             commands::test_notification,
+            commands::test_proxy,
             commands::fetch_tracker_list,
             commands::check_trackers,
             commands::apply_trackers,

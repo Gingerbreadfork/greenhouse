@@ -79,6 +79,30 @@ pub async fn check_all(
     results
 }
 
+/// Checks the trackers that are not UDP and marks the UDP ones as left
+/// alone, for when nothing but the proxy may be used. `http` is expected to
+/// go through the proxy already.
+pub async fn check_without_udp(
+    http: reqwest::Client,
+    trackers: Vec<String>,
+    budget: Duration,
+) -> Vec<TrackerHealth> {
+    let is_udp = |url: &String| crate::announces::is_udp(url);
+    let asked: Vec<String> = trackers.iter().filter(|url| !is_udp(url)).cloned().collect();
+    let mut answers = check_all(http, None, asked, budget).await.into_iter();
+    trackers
+        .iter()
+        .map(|url| {
+            if is_udp(url) {
+                return TrackerHealth::skipped(url, crate::announces::UDP_OFF);
+            }
+            answers
+                .next()
+                .unwrap_or_else(|| TrackerHealth::skipped(url, "the check did not finish"))
+        })
+        .collect()
+}
+
 async fn check_one(
     http: &reqwest::Client,
     device: Option<&str>,
@@ -610,6 +634,25 @@ mod tests {
                 "url": "udp://a:1/announce", "status": "silent", "ms": null, "reason": "no reply"
             })
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn udp_trackers_are_left_alone_when_only_the_proxy_may_be_used() {
+        let (udp, mut seen) = udp_tracker(|id| vec![accepted(id)]).await;
+        let (http, _asked) =
+            http_tracker("HTTP/1.1 200 OK\r\ncontent-length: 27\r\n\r\nd8:intervali1800e5:peers0:e")
+                .await;
+        let trackers = vec![udp.clone(), http.clone(), "wss://tracker.example/announce".to_string()];
+
+        let results = check_without_udp(client(), trackers, QUICK).await;
+
+        assert_eq!(results[0].url, udp);
+        assert_eq!(results[0].status, "skipped");
+        assert_eq!(results[0].reason.as_deref(), Some(crate::announces::UDP_OFF));
+        assert_eq!((results[1].url.as_str(), results[1].status), (http.as_str(), "answered"));
+        assert_eq!(results[2].status, "skipped");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(seen.try_recv().is_err(), "the UDP tracker was asked anyway");
     }
 
     /// A check goes out over the bound interface or not at all.

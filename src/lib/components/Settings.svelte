@@ -5,7 +5,8 @@
   import { store } from '../store.svelte';
   import { api } from '../api';
   import { bytes, uptime } from '../format';
-  import type { BlocklistStatus, NetInterface } from '../types';
+  import { portOf, proxyReady, proxyTestText } from '../proxy';
+  import type { BlocklistStatus, NetInterface, ProxySettings } from '../types';
 
   const settings = $derived(store.settings!);
 
@@ -100,6 +101,57 @@
       ? interfaces
       : [...interfaces, { name: settings.bind_interface, up: false }]
   );
+
+  const proxy = $derived(settings.proxy);
+  /** Opened to take an address, before there is one to switch it on with. */
+  let proxyOpen = $state(false);
+  const proxyShown = $derived(proxy.enabled || proxyOpen);
+  /** The login as typed. It is saved once it is whole, or empty. */
+  let login = $state({
+    username: store.settings?.proxy.username ?? '',
+    password: store.settings?.proxy.password ?? ''
+  });
+  const halfLogin = $derived((login.username.trim() === '') !== (login.password === ''));
+  let testing = $state(false);
+  let tested = $state<{ text: string; tone: 'good' | 'bad' } | null>(null);
+
+  /** The proxy is switched on as soon as it has an address to be saved with. */
+  async function patchProxy(patch: Partial<ProxySettings>) {
+    tested = null;
+    const next = { ...proxy, ...patch };
+    if (proxyOpen && proxyReady(next)) next.enabled = true;
+    if ((await store.patchSettings({ proxy: next }, 'the proxy')) && next.enabled) {
+      proxyOpen = false;
+    }
+  }
+
+  function toggleProxy(on: boolean) {
+    if (!on) {
+      proxyOpen = false;
+      void patchProxy({ enabled: false });
+    } else if (proxyReady(proxy)) {
+      void patchProxy({ enabled: true });
+    } else {
+      proxyOpen = true;
+    }
+  }
+
+  function setLogin() {
+    if (!halfLogin) void patchProxy({ username: login.username.trim(), password: login.password });
+  }
+
+  async function testProxy() {
+    testing = true;
+    tested = null;
+    const trying = { ...proxy, username: login.username.trim(), password: login.password };
+    try {
+      tested = proxyTestText(await api.testProxy(trying), trying);
+    } catch (e) {
+      tested = { text: String(e), tone: 'bad' };
+    } finally {
+      testing = false;
+    }
+  }
 
   async function chooseFolder(title: string): Promise<string | null> {
     const picked = await open({
@@ -423,9 +475,13 @@
       <div class="field-text">
         <span class="label">Incoming port</span>
         <span class="hint">
-          {store.session.listen_port
-            ? `Listening on ${store.session.listen_port} right now.`
-            : 'Leave empty to pick a free port each time.'}
+          {#if store.proxy.only}
+            Not listening while nothing but the proxy is used.
+          {:else if store.session.listen_port}
+            Listening on {store.session.listen_port} right now.
+          {:else}
+            Leave empty to pick a free port each time.
+          {/if}
         </span>
       </div>
       <div class="rate">
@@ -444,7 +500,11 @@
     <div class="field">
       <div class="field-text">
         <span class="label">Ask the router to forward that port</span>
-        <span class="hint">Uses UPnP, if your router allows it.</span>
+        <span class="hint">
+          {store.proxy.only
+            ? 'Off while nothing but the proxy is used.'
+            : 'Uses UPnP, if your router allows it.'}
+        </span>
       </div>
       <Switch
         checked={settings.enable_upnp}
@@ -454,7 +514,15 @@
     <div class="field">
       <div class="field-text">
         <span class="label">Connect over</span>
-        <span class="hint">uTP is gentler on the rest of your connection.</span>
+        <span class="hint">
+          {#if store.proxy.only}
+            Every connection goes out through the proxy, over TCP.
+          {:else if store.proxy.active}
+            Outgoing connections go through the proxy over TCP. This is for incoming ones.
+          {:else}
+            uTP is gentler on the rest of your connection.
+          {/if}
+        </span>
       </div>
       <div class="segments">
         {#each transports as t (t.key)}
@@ -468,16 +536,25 @@
       </div>
     </div>
     {#if store.platform === 'linux'}
-      <div class="field">
+      <div class={['field', { wrap: store.proxy.active || proxyShown }]}>
         <div class="field-text">
           <span class="label">Only use this network interface</span>
           <span class="hint">
-            {#if store.boundInterface === 'lo' && settings.bind_interface}
-              {settings.bind_interface} was missing at start, so torrent traffic is blocked.
+            {#if store.proxy.only}
+              Nothing but the proxy is in use, so there is nothing else to tie to an interface.
+            {:else if store.boundInterface === 'lo' && settings.bind_interface}
+              {settings.bind_interface} was missing at start, so
+              {store.proxy.active
+                ? 'everything that does not go through the proxy is blocked.'
+                : 'torrent traffic is blocked.'}
             {:else if store.boundInterface}
               Tied to {store.boundInterface} right now. If it goes down, nothing is sent elsewhere.
             {:else}
               Pick your VPN's interface and torrents never fall back to your normal connection.
+            {/if}
+            {#if (store.proxy.active || proxyShown) && !store.proxy.only}
+              Connections through the proxy are not tied to it: they go wherever the proxy is
+              reached.
             {/if}
           </span>
         </div>
@@ -492,6 +569,117 @@
             <option value={i.name}>{i.name}{i.up ? '' : ' (down)'}</option>
           {/each}
         </select>
+      </div>
+    {/if}
+    <div class="field wrap">
+      <div class="field-text">
+        <span class="label">Use a SOCKS5 proxy</span>
+        <span class="hint">
+          Connections out to peers and to HTTP trackers go through it, and so do feeds, tracker
+          lists and the blocklist. UDP trackers, DHT, local peer discovery and incoming
+          connections do not, and names are looked up on this machine.
+          {#if store.selfUpdates}Looking for a new version of Greenhouse does not use it.{/if}
+          {#if settings.bind_interface}
+            Connections to the proxy are not tied to {settings.bind_interface}.
+          {/if}
+        </span>
+      </div>
+      <Switch checked={proxyShown} onchange={toggleProxy} />
+    </div>
+    {#if proxyShown}
+      <div class="field stack wrap">
+        <div class="field-text">
+          <span class="label">Proxy address</span>
+          <span class={['hint', tested?.tone]} role="status">
+            {#if tested}
+              {tested.text}
+            {:else if !proxyReady(proxy)}
+              Give its address and the proxy is switched on.
+            {:else}
+              A host name or an IPv4 address. Test connects and logs in, and asks for nothing more.
+            {/if}
+          </span>
+        </div>
+        <div class="pair">
+          <input
+            class="wide"
+            value={proxy.host}
+            spellcheck="false"
+            autocapitalize="off"
+            placeholder="127.0.0.1"
+            aria-label="Proxy host"
+            onchange={(e) => patchProxy({ host: e.currentTarget.value.trim() })}
+          />
+          <div class="rate">
+            <input
+              type="number"
+              min="1"
+              max="65535"
+              value={proxy.port || ''}
+              placeholder="1080"
+              aria-label="Proxy port"
+              onchange={(e) => patchProxy({ port: portOf(e.currentTarget.value) })}
+            />
+            <span class="unit">port</span>
+          </div>
+          <button class="btn" disabled={testing || !proxyReady(proxy)} onclick={testProxy}>
+            {testing ? 'Testing…' : 'Test'}
+          </button>
+        </div>
+      </div>
+      <div class="field stack wrap">
+        <div class="field-text">
+          <span class="label">Username and password</span>
+          <span class="hint">
+            {halfLogin
+              ? 'A login needs both. Leave both empty for a proxy without one.'
+              : 'Only if the proxy asks for them. Kept as plain text in the settings file.'}
+          </span>
+        </div>
+        <div class="pair">
+          <input
+            class="wide"
+            bind:value={login.username}
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            placeholder="Username"
+            aria-label="Proxy username"
+            onchange={setLogin}
+          />
+          <input
+            class="wide"
+            type="password"
+            bind:value={login.password}
+            autocomplete="off"
+            placeholder="Password"
+            aria-label="Proxy password"
+            onchange={setLogin}
+          />
+        </div>
+      </div>
+      <div class="field wrap">
+        <div class="field-text">
+          <span class="label">Use nothing but the proxy</span>
+          <span class="hint">
+            {#if store.proxyOnlySupported}
+              Turns off DHT, local peer discovery, UPnP, incoming connections and UDP trackers,
+              so peers are found through HTTP trackers alone. A torrent with only UDP trackers,
+              or a magnet link without an HTTP tracker, finds none. Names are still looked up on
+              this machine{store.selfUpdates
+                ? ', and looking for a new version of Greenhouse still connects directly.'
+                : '.'}
+            {:else}
+              Only on Linux, where UDP trackers can be kept from sending around the proxy. Here
+              they cannot, so there is no switch that would claim it.
+            {/if}
+          </span>
+        </div>
+        {#if store.proxyOnlySupported}
+          <Switch checked={proxy.only} onchange={(on) => patchProxy({ only: on })} />
+        {:else}
+          <span class="absent">Linux only</span>
+        {/if}
       </div>
     {/if}
     <div class="field stack">
@@ -746,7 +934,9 @@
   <footer class="about">
     <span>Greenhouse {store.version}</span>
     <span class="dot">·</span>
-    <span>listening on port {store.session.listen_port ?? '—'}</span>
+    <span>
+      {store.proxy.only ? 'not listening' : `listening on port ${store.session.listen_port ?? '—'}`}
+    </span>
     <span class="dot">·</span>
     <span>running for {uptime(store.session.uptime_seconds)}</span>
   </footer>
@@ -842,6 +1032,9 @@
   }
 
   .path { color: var(--ink-dim); }
+
+  .hint.good { color: var(--ink-dim); }
+  .hint.bad { color: var(--alarm); }
 
   .pair { display: flex; gap: 6px; }
 

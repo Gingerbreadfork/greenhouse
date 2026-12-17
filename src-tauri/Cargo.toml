@@ -24,7 +24,7 @@ librqbit = "9"
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "fs", "macros", "net", "io-util"] }
 parking_lot = "0.12"
-reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "socks"] }
 url = "2"
 bytes = "1"
 percent-encoding = "2"

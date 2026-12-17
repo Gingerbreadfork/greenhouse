@@ -100,10 +100,22 @@ impl Heard {
     }
 
     /// The problem a torrent has with the trackers it is being announced to.
-    pub fn problem(&self, info_hash: &str) -> Option<TrackerProblem> {
-        let known = self.known.get(info_hash)?;
+    /// With `udp_off` its UDP trackers cannot be reached and do not count,
+    /// and having no other kind is the problem.
+    pub fn problem(&self, info_hash: &str, udp_off: bool) -> Option<TrackerProblem> {
         self.running.get(info_hash)?;
-        problem(&self.announcing(info_hash), Some(known))
+        let mut announcing = self.announcing(info_hash);
+        if udp_off {
+            announcing.retain(|tracker| !is_udp(tracker));
+            if announcing.is_empty() {
+                return Some(TrackerProblem {
+                    kind: ProblemKind::Unused,
+                    message: UDP_ONLY.into(),
+                    tracker: None,
+                });
+            }
+        }
+        problem(&announcing, Some(self.known.get(info_hash)?))
     }
 
     fn of(&mut self, info_hash: &str, tracker: &str) -> &mut Known {
@@ -181,7 +193,16 @@ pub enum ProblemKind {
     Rejected,
     /// None of its trackers gave an answer.
     Unreachable,
+    /// None of its trackers is one that may be used.
+    Unused,
 }
+
+/// Why a UDP tracker is left out while nothing but the proxy is used.
+pub const UDP_OFF: &str = "UDP trackers are off while nothing but the proxy is used";
+
+/// What is wrong with a torrent that has only such trackers to announce to.
+const UDP_ONLY: &str =
+    "it is only announced to UDP trackers, which are off while nothing but the proxy is used";
 
 /// What stands between a torrent and its trackers.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -267,11 +288,13 @@ pub struct TrackerStatus {
 
 /// Every tracker of a torrent with what is known of it. `announcing` are the
 /// ones the engine is announcing to now, which is none while it is stopped.
+/// With `udp_off` nothing sent to a UDP tracker leaves this machine.
 pub fn statuses(
     trackers: &[String],
     announcing: &[String],
     private: bool,
     known: &HashMap<String, Known>,
+    udp_off: bool,
 ) -> Vec<TrackerStatus> {
     trackers
         .iter()
@@ -290,6 +313,8 @@ pub fn statuses(
             };
             let left_out = if !can_announce(url) {
                 Some("Only HTTP and UDP trackers are announced to")
+            } else if udp_off && is_udp(url) {
+                Some(UDP_OFF)
             } else if private && !announcing.is_empty() && !announcing.contains(url) {
                 Some("A private torrent is announced to one of its trackers only")
             } else {
@@ -324,6 +349,11 @@ pub fn statuses(
 pub fn can_announce(tracker: &str) -> bool {
     let scheme = tracker.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase());
     matches!(scheme.as_deref(), Some("http" | "https" | "udp"))
+}
+
+/// Whether a tracker is announced to over UDP.
+pub fn is_udp(tracker: &str) -> bool {
+    tracker.get(..6).is_some_and(|scheme| scheme.eq_ignore_ascii_case("udp://"))
 }
 
 /// Whether a tracker's refusal means it does not know the torrent, which is
@@ -843,7 +873,7 @@ mod tests {
         known.get_mut(&all[0]).unwrap().scrape = Some(Scrape { counts: Some((12, 3)), at: 90 });
         known.get_mut(&all[2]).unwrap().scrape = Some(Scrape { counts: None, at: 91 });
 
-        let listed = statuses(&all, &all[..4], false, &known);
+        let listed = statuses(&all, &all[..4], false, &known, false);
         let said: Vec<&str> = listed.iter().map(|s| s.status).collect();
         assert_eq!(said, ["working", "rejected", "silent", "waiting", "unused"]);
         assert_eq!((listed[0].seeders, listed[0].leechers), (Some(12), Some(3)));
@@ -855,12 +885,66 @@ mod tests {
         assert_eq!(listed[3].at, None);
         assert!(listed[4].message.as_deref().unwrap().contains("HTTP and UDP"));
 
-        let private = statuses(&all[..2], &all[..1], true, &known);
+        let private = statuses(&all[..2], &all[..1], true, &known, false);
         assert_eq!(private[1].status, "unused");
         assert!(private[1].message.as_deref().unwrap().contains("one of its trackers"));
         // Stopped, nothing says which of them the engine would use.
-        let stopped = statuses(&all[..2], &[], true, &known);
+        let stopped = statuses(&all[..2], &[], true, &known, false);
         assert_eq!((stopped[0].status, stopped[1].status), ("working", "rejected"));
+    }
+
+    #[test]
+    fn udp_trackers_are_left_out_while_nothing_but_the_proxy_is_used() {
+        let all: Vec<String> = ["udp://a.example:6969/announce", "http://b.example/announce"]
+            .iter()
+            .map(|tracker| tracker.to_string())
+            .collect();
+        let known: HashMap<String, Known> =
+            [(all[0].clone(), silent("no reply")), (all[1].clone(), told(Outcome::Working))].into();
+
+        let listed = statuses(&all, &all, false, &known, true);
+        assert_eq!((listed[0].status, listed[1].status), ("unused", "working"));
+        assert_eq!(listed[0].message.as_deref(), Some(UDP_OFF));
+        // With UDP in use the same tracker is one that did not answer.
+        assert_eq!(statuses(&all, &all, false, &known, false)[0].status, "silent");
+        assert!(is_udp("UDP://a.example:1/announce") && !is_udp("http://udp.example/announce"));
+    }
+
+    #[test]
+    fn a_torrent_with_only_udp_trackers_has_none_it_can_use() {
+        let (udp, http) = ("udp://a.example:6969/announce", "http://b.example/announce");
+        let going = |tracker: &str| Loop {
+            handles: 1,
+            info_hash: "aa".into(),
+            tracker: tracker.into(),
+            udp: is_udp(tracker),
+            round: Round::default(),
+        };
+        let mut heard = Heard::default();
+        heard.started(1, going(udp));
+        assert_eq!(heard.problem("aa", false), None);
+        heard.of("aa", udp).announce = Some((Outcome::Silent("no reply".into()), 100));
+        assert_eq!(heard.problem("aa", false).unwrap().kind, ProblemKind::Unreachable);
+
+        let unused = heard.problem("aa", true).unwrap();
+        assert_eq!((unused.kind, unused.tracker.as_deref()), (ProblemKind::Unused, None));
+        assert!(unused.message.contains("UDP trackers"));
+
+        // One HTTP tracker is judged as the only tracker it has.
+        heard.started(2, going(http));
+        assert_eq!(heard.problem("aa", true), None);
+        heard.of("aa", http).announce = Some((Outcome::Working, 101));
+        assert_eq!(heard.problem("aa", true), None);
+        heard.of("aa", http).announce = Some((Outcome::Silent("no reply".into()), 102));
+        let unreachable = heard.problem("aa", true).unwrap();
+        assert_eq!(unreachable.kind, ProblemKind::Unreachable);
+        assert_eq!(unreachable.tracker.as_deref(), Some("b.example"));
+
+        // Stopped, it announces to nothing and has no problem.
+        heard.ended(1);
+        heard.ended(2);
+        assert_eq!(heard.problem("aa", true), None);
+        assert_eq!(serde_json::to_value(ProblemKind::Unused).unwrap(), "unused");
     }
 
     /// The interface sees the fields `TrackerStatus` and `TrackerProblem` in
@@ -870,7 +954,7 @@ mod tests {
         let all = trackers(&["a"]);
         let known = knowing(&[("a", rejected("Unregistered torrent"))]);
         assert_eq!(
-            serde_json::to_value(statuses(&all, &all, false, &known)).unwrap(),
+            serde_json::to_value(statuses(&all, &all, false, &known, false)).unwrap(),
             serde_json::json!([{
                 "url": "http://a.example/announce",
                 "status": "rejected",
@@ -1079,10 +1163,10 @@ mod tests {
 
         let mut both = vec![used.clone(), spare.clone()];
         both.sort();
-        let listed = statuses(&both, &announcing(&hash), true, &known(&hash));
+        let listed = statuses(&both, &announcing(&hash), true, &known(&hash), false);
         let said = |url: &str| listed.iter().find(|s| s.url == url).unwrap().status;
         assert_eq!((said(&used), said(&spare)), ("rejected", "unused"));
-        assert!(heard().problem(&hash).is_some());
+        assert!(heard().problem(&hash, false).is_some());
 
         // Stopped, it announces to nothing and so has no problem.
         let handle = session.get(librqbit::api::TorrentIdOrHash::parse(&hash).unwrap()).unwrap();
@@ -1094,8 +1178,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(announcing(&hash).is_empty());
-        assert_eq!(heard().problem(&hash), None);
-        let listed = statuses(&both, &announcing(&hash), true, &known(&hash));
+        assert_eq!(heard().problem(&hash, false), None);
+        let listed = statuses(&both, &announcing(&hash), true, &known(&hash), false);
         assert!(listed.iter().all(|s| s.status != "unused"));
     }
 

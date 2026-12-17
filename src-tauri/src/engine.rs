@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use librqbit::{
-    Api, ListenerMode, ListenerOptions, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStats, TorrentStatsState,
+    Api, ConnectionOptions, ListenerMode, ListenerOptions, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStats, TorrentStatsState,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::announces::{self, TrackerProblem, TrackerStatus};
+use crate::proxy::{self, Route};
 use crate::settings::{Paths, Settings};
 
 /// Which transports the session speaks.
@@ -57,14 +58,16 @@ fn interface_exists(name: &str) -> bool {
 }
 
 /// The device to bind to on this system, and a warning when the setting
-/// cannot be honoured.
-fn bind_device(wanted: &str) -> (Option<String>, Option<String>) {
+/// cannot be honoured. `proxied` is whether a proxy carries the outgoing
+/// connections, which no device holds back.
+fn bind_device(wanted: &str, proxied: bool) -> (Option<String>, Option<String>) {
     #[cfg(target_os = "linux")]
     {
-        choose_bind_device(wanted, interface_exists)
+        choose_bind_device(wanted, proxied, interface_exists)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = proxied;
         let wanted = wanted.trim();
         if wanted.is_empty() {
             return (None, None);
@@ -84,6 +87,7 @@ fn bind_device(wanted: &str) -> (Option<String>, Option<String>) {
 #[cfg(any(target_os = "linux", test))]
 fn choose_bind_device(
     wanted: &str,
+    proxied: bool,
     exists: impl Fn(&str) -> bool,
 ) -> (Option<String>, Option<String>) {
     let wanted = wanted.trim();
@@ -93,19 +97,32 @@ fn choose_bind_device(
     if exists(wanted) {
         return (Some(wanted.to_string()), None);
     }
+    let blocked = if proxied {
+        "everything that does not go through the proxy is blocked"
+    } else {
+        "torrent traffic is blocked"
+    };
     (
-        Some("lo".into()),
+        Some(LOOPBACK.into()),
         Some(format!(
-            "The network interface {wanted} is not available, so torrent traffic is blocked. \
+            "The network interface {wanted} is not available, so {blocked}. \
              Bring it up and restart Greenhouse."
         )),
     )
 }
 
+/// The interface nothing leaves the machine through.
+const LOOPBACK: &str = "lo";
+
 pub struct Engine {
     pub session: Arc<Session>,
-    /// The interface traffic is tied to for this run, if any.
+    /// The interface traffic is tied to for this run, if any. Connections
+    /// through a proxy are not tied to it.
     pub bound_interface: Option<String>,
+    /// The proxy outgoing connections go through for this run, if any.
+    pub proxy: Option<Route>,
+    /// For Greenhouse's own requests, which take the engine's way out.
+    pub http: reqwest::Client,
     pub blocklist_active: bool,
     /// When the blocklist in use was downloaded, in seconds since 1970.
     pub blocklist_loaded: Option<u64>,
@@ -121,8 +138,11 @@ pub struct Running {
     pub blocklist_loaded: Option<u64>,
     /// The settings this engine was built from, to fall back on.
     pub applied: Settings,
-    /// For feeds, tracker lists and the blocklist. Tied to the same interface
-    /// as the engine, so those requests cannot go around it.
+    /// The proxy outgoing connections go through, if any.
+    pub proxy: Option<Route>,
+    /// For feeds, tracker lists and the blocklist. It takes the engine's own
+    /// way out, the proxy or else the interface, so those requests cannot go
+    /// around it.
     pub http: reqwest::Client,
 }
 
@@ -130,20 +150,36 @@ impl Running {
     pub fn new(engine: Engine, applied: Settings) -> Self {
         Self {
             api: Api::new(engine.session.clone(), None),
-            http: http_client(engine.bound_interface.as_deref()),
+            http: engine.http,
             session: engine.session,
             bound_interface: engine.bound_interface,
             blocklist_active: engine.blocklist_active,
             blocklist_loaded: engine.blocklist_loaded,
             applied,
+            proxy: engine.proxy,
         }
+    }
+
+    /// Whether everything that would go around the proxy is off, UDP
+    /// trackers included.
+    pub fn proxy_only(&self) -> bool {
+        self.proxy.as_ref().is_some_and(|route| route.only)
     }
 }
 
-fn http_client(bound_interface: Option<&str>) -> reqwest::Client {
+/// A client that goes out through the proxy when there is one, as the
+/// engine's own does, and otherwise over the bound interface. With a proxy
+/// it fails rather than give back a client that would go around it.
+fn http_client(
+    bound_interface: Option<&str>,
+    proxy: Option<&Route>,
+) -> reqwest::Result<reqwest::Client> {
     let builder = reqwest::Client::builder()
         .user_agent(concat!("Greenhouse/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(20));
+    if let Some(route) = proxy {
+        return builder.proxy(route.http.clone()).build();
+    }
     #[cfg(target_os = "linux")]
     let builder = match bound_interface {
         Some(device) => builder.interface(device),
@@ -151,7 +187,7 @@ fn http_client(bound_interface: Option<&str>) -> reqwest::Client {
     };
     #[cfg(not(target_os = "linux"))]
     let _ = bound_interface;
-    builder.build().unwrap_or_default()
+    Ok(builder.build().unwrap_or_default())
 }
 
 /// Holds the running engine so it can be replaced without restarting the app.
@@ -182,33 +218,44 @@ fn peer_limit(setting: u32, open_files: Option<u64>) -> Option<usize> {
     (affordable < 128).then_some(affordable)
 }
 
+/// What the engine is started with. A proxy takes the outgoing peer
+/// connections and the HTTP requests. When nothing but the proxy is to be
+/// used, DHT, local peer discovery and listening are left out, and the UDP
+/// tracker socket, which the engine opens regardless, is tied to loopback.
 fn session_options(
     paths: &Paths,
     settings: &Settings,
     bind_device_name: Option<String>,
     blocklist_url: Option<String>,
+    proxy: Option<&Route>,
 ) -> SessionOptions {
     let listen_addr: std::net::SocketAddr =
         (std::net::Ipv6Addr::UNSPECIFIED, settings.listen_port).into();
+    let proxy_only = proxy.is_some_and(|route| route.only);
     SessionOptions {
         persistence: Some(SessionPersistenceConfig::Json {
             folder: Some(paths.session_dir()),
         }),
         fastresume: true,
-        dht: Some(librqbit::DhtSessionConfig {
+        dht: (!proxy_only).then(|| librqbit::DhtSessionConfig {
             persistence: Some(librqbit::dht::DhtPersistenceConfig {
                 config_filename: paths.dht_file.clone(),
                 ..Default::default()
             }),
             ..Default::default()
         }),
-        bind_device_name,
+        disable_local_service_discovery: proxy_only,
+        bind_device_name: if proxy_only { Some(LOOPBACK.into()) } else { bind_device_name },
         blocklist_url,
         peer_limit: peer_limit(settings.peer_limit_per_torrent, crate::fdlimit::current()),
-        listen: Some(ListenerOptions {
+        listen: (!proxy_only).then(|| ListenerOptions {
             mode: listener_mode(&settings.transport),
             listen_addr,
             enable_upnp_port_forwarding: settings.enable_upnp,
+            ..Default::default()
+        }),
+        connect: proxy.map(|route| ConnectionOptions {
+            proxy_url: Some(route.url.clone()),
             ..Default::default()
         }),
         ratelimits: librqbit::limits::LimitsConfig {
@@ -250,21 +297,43 @@ async fn start_session(
 }
 
 pub async fn build_session(paths: &Paths, settings: &Settings) -> Result<Engine> {
-    let (bind_device_name, bind_warning) = bind_device(&settings.bind_interface);
+    let (route, proxy_warnings) =
+        proxy::route(&settings.proxy).context("could not set up the proxy")?;
+    // With nothing but the proxy in use there is no interface left to choose.
+    let (bind_device_name, bind_warning) = if route.as_ref().is_some_and(|r| r.only) {
+        (Some(LOOPBACK.to_string()), None)
+    } else {
+        bind_device(&settings.bind_interface, route.is_some())
+    };
+    let http = http_client(bind_device_name.as_deref(), route.as_ref())
+        .context("could not set up the proxy")?;
     let downloaded = crate::settings::modified_secs(&paths.blocklist_file());
     let (session, blocklist_active, blocklist_warning) = start_session(
         settings.download_dir.clone().into(),
         blocklist_source(paths, settings),
-        |blocklist| session_options(paths, settings, bind_device_name.clone(), blocklist),
+        |blocklist| {
+            session_options(paths, settings, bind_device_name.clone(), blocklist, route.as_ref())
+        },
     )
     .await
-    .context("could not start the torrent session")?;
+    // The engine quotes the proxy address, login and all, when it turns it down.
+    .map_err(|e| {
+        let why = proxy::scrub(&format!("{e:#}"));
+        anyhow::anyhow!("could not start the torrent session: {why}")
+    })?;
     Ok(Engine {
         session,
         bound_interface: bind_device_name,
+        proxy: route,
+        http,
         blocklist_active,
         blocklist_loaded: downloaded.filter(|_| blocklist_active),
-        warnings: bind_warning.into_iter().chain(blocklist_warning).collect(),
+        warnings: proxy_warnings
+            .into_iter()
+            .chain(bind_warning)
+            .chain(blocklist_warning)
+            .map(|warning| proxy::scrub(&warning))
+            .collect(),
     })
 }
 
@@ -362,7 +431,8 @@ fn tracker_hosts(trackers: &std::collections::HashSet<url::Url>) -> Vec<String> 
 }
 
 /// Every tracker of a torrent with how its last announce went, in order.
-pub fn tracker_statuses(handle: &librqbit::ManagedTorrent) -> Vec<TrackerStatus> {
+/// `udp_off` is whether UDP trackers are kept from being used.
+pub fn tracker_statuses(handle: &librqbit::ManagedTorrent, udp_off: bool) -> Vec<TrackerStatus> {
     let mut trackers: Vec<String> =
         handle.shared().trackers.iter().map(|tracker| tracker.to_string()).collect();
     trackers.sort();
@@ -371,7 +441,7 @@ pub fn tracker_statuses(handle: &librqbit::ManagedTorrent) -> Vec<TrackerStatus>
         let heard = announces::heard();
         (heard.announcing(&hash), heard.known(&hash))
     };
-    announces::statuses(&trackers, &announcing, is_private(handle), &known)
+    announces::statuses(&trackers, &announcing, is_private(handle), &known, udp_off)
 }
 
 /// Whether a torrent is in a state to announce. One that is stopped or still
@@ -383,6 +453,15 @@ fn announces_now(handle: &librqbit::ManagedTorrent, stats: &TorrentStats) -> boo
 }
 
 pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
+    rows(session, false)
+}
+
+/// The rows of a running engine, each judged by the trackers it can use.
+pub fn rows_of(running: &Running) -> Vec<TorrentRow> {
+    rows(&running.session, running.proxy_only())
+}
+
+fn rows(session: &Arc<Session>, udp_off: bool) -> Vec<TorrentRow> {
     let (mut rows, announcing): (Vec<TorrentRow>, Vec<bool>) = session.with_torrents(|torrents| {
         torrents
             .map(|(id, handle)| {
@@ -460,7 +539,7 @@ pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
     let heard = announces::heard();
     for (row, announcing) in rows.iter_mut().zip(announcing) {
         if announcing {
-            row.tracker_problem = heard.problem(&row.info_hash);
+            row.tracker_problem = heard.problem(&row.info_hash, udp_off);
         }
     }
     rows
@@ -484,6 +563,8 @@ pub struct SessionSummary {
     pub blocked_outgoing: u64,
     pub connect_tcp: u64,
     pub connect_utp: u64,
+    /// Connections made through the proxy.
+    pub connect_socks: u64,
     pub connect_errors: u64,
 }
 
@@ -491,6 +572,7 @@ pub fn session_summary(session: &Arc<Session>, settings: &Settings) -> SessionSu
     let stats = session.stats_snapshot();
     let tcp = &stats.connections.tcp;
     let utp = &stats.connections.utp;
+    let socks = &stats.connections.socks;
     SessionSummary {
         download_speed: stats.download_speed.as_bytes(),
         upload_speed: stats.upload_speed.as_bytes(),
@@ -504,7 +586,13 @@ pub fn session_summary(session: &Arc<Session>, settings: &Settings) -> SessionSu
         blocked_outgoing: stats.counters.blocked_outgoing,
         connect_tcp: tcp.v4.successes + tcp.v6.successes,
         connect_utp: utp.v4.successes + utp.v6.successes,
-        connect_errors: tcp.v4.errors + tcp.v6.errors + utp.v4.errors + utp.v6.errors,
+        connect_socks: socks.v4.successes + socks.v6.successes,
+        connect_errors: tcp.v4.errors
+            + tcp.v6.errors
+            + utp.v4.errors
+            + utp.v6.errors
+            + socks.v4.errors
+            + socks.v6.errors,
         dht_nodes: session.get_dht().map(|dht| {
             let stats = dht.stats();
             stats.routing_table_size + stats.routing_table_size_v6
@@ -541,7 +629,7 @@ pub struct TorrentDetail {
     pub added_source: Option<String>,
 }
 
-pub fn torrent_detail(api: &Api, paths: &Paths, id: usize) -> Result<TorrentDetail> {
+pub fn torrent_detail(api: &Api, paths: &Paths, id: usize, udp_off: bool) -> Result<TorrentDetail> {
     let handle = api
         .mgr_handle(id.into())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -597,7 +685,7 @@ pub fn torrent_detail(api: &Api, paths: &Paths, id: usize) -> Result<TorrentDeta
         piece_size,
         files,
         trackers,
-        tracker_status: tracker_statuses(&handle),
+        tracker_status: tracker_statuses(&handle, udp_off),
         peers,
         added_source,
     })
@@ -689,12 +777,24 @@ mod tests {
 
     #[test]
     fn a_missing_interface_falls_back_to_loopback() {
-        assert_eq!(choose_bind_device("", |_| false), (None, None));
-        assert_eq!(choose_bind_device(" wg0 ", |_| true), (Some("wg0".into()), None));
+        assert_eq!(choose_bind_device("", false, |_| false), (None, None));
+        assert_eq!(choose_bind_device(" wg0 ", false, |_| true), (Some("wg0".into()), None));
 
-        let (device, warning) = choose_bind_device("wg0", |_| false);
+        let (device, warning) = choose_bind_device("wg0", false, |_| false);
         assert_eq!(device.as_deref(), Some("lo"));
-        assert!(warning.unwrap().contains("wg0"));
+        let warning = warning.unwrap();
+        assert!(warning.contains("wg0") && warning.contains("torrent traffic is blocked"));
+    }
+
+    /// The proxy's connections are tied to no interface, so losing one does
+    /// not stop them, and the warning must not say it does.
+    #[test]
+    fn a_missing_interface_does_not_claim_to_block_the_proxy() {
+        let (device, warning) = choose_bind_device("wg0", true, |_| false);
+        assert_eq!(device.as_deref(), Some("lo"));
+        let warning = warning.unwrap();
+        assert!(warning.contains("does not go through the proxy"), "{warning}");
+        assert!(!warning.contains("torrent traffic is blocked"));
     }
 
     /// Feed and blocklist requests go out over the bound interface or not at all.
@@ -712,8 +812,9 @@ mod tests {
             }
         });
 
-        assert!(http_client(Some("lo")).get(&url).send().await.is_ok());
-        assert!(http_client(Some("gh-not-there0")).get(&url).send().await.is_err());
+        let over = |device| http_client(Some(device), None).unwrap();
+        assert!(over("lo").get(&url).send().await.is_ok());
+        assert!(over("gh-not-there0").get(&url).send().await.is_err());
     }
 
     fn offline(blocklist_url: Option<String>) -> SessionOptions {
@@ -758,6 +859,259 @@ mod tests {
             start_session(dir.join("dl"), Some(source), offline).await.unwrap();
         assert!(!active);
         assert!(warning.unwrap().contains("blocklist"));
+    }
+
+    fn scratch_paths(name: &str) -> Paths {
+        let dir = scratch(name);
+        Paths { config_dir: dir.clone(), data_dir: dir.clone(), dht_file: Some(dir.join("dht.json")) }
+    }
+
+    fn route_to(settings: &proxy::Proxy, only: bool) -> Route {
+        Route { only, ..proxy::route(settings).unwrap().0.unwrap() }
+    }
+
+    fn proxy_at(host: &str) -> proxy::Proxy {
+        proxy::Proxy { enabled: true, host: host.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn with_the_proxy_off_the_engine_connects_as_it_always_did() {
+        let paths = scratch_paths("options-off");
+        let settings = Settings { listen_port: 4242, ..Default::default() };
+
+        let options = session_options(&paths, &settings, Some("wg0".into()), None, None);
+
+        assert!(options.connect.is_none());
+        assert!(options.dht.is_some());
+        assert!(!options.disable_local_service_discovery);
+        assert_eq!(options.bind_device_name.as_deref(), Some("wg0"));
+        let listen = options.listen.unwrap();
+        assert_eq!(listen.listen_addr.port(), 4242);
+        assert!(listen.enable_upnp_port_forwarding);
+    }
+
+    /// The proxy takes what the engine sends out over TCP and HTTP. What it
+    /// does not take stays on, tied to the interface as before.
+    #[test]
+    fn a_proxy_takes_outgoing_connections_and_leaves_the_rest_as_it_was() {
+        let paths = scratch_paths("options-on");
+        let settings = Settings { proxy: proxy_at("proxy.example"), ..Default::default() };
+        let route = route_to(&settings.proxy, false);
+
+        let options = session_options(&paths, &settings, Some("wg0".into()), None, Some(&route));
+
+        let connect = options.connect.unwrap();
+        assert_eq!(connect.proxy_url.as_deref(), Some("socks5://proxy.example:1080"));
+        assert!(connect.enable_tcp);
+        assert!(options.dht.is_some());
+        assert!(options.listen.is_some_and(|listen| listen.enable_upnp_port_forwarding));
+        assert!(!options.disable_local_service_discovery);
+        assert_eq!(options.bind_device_name.as_deref(), Some("wg0"));
+        assert!(!options.disable_trackers);
+    }
+
+    /// DHT, local peer discovery and listening, which UPnP and incoming
+    /// connections hang on, are left out. The UDP tracker socket cannot be,
+    /// so it is tied to loopback.
+    #[test]
+    fn nothing_but_the_proxy_turns_off_what_would_go_around_it() {
+        let paths = scratch_paths("options-only");
+        let settings = Settings {
+            proxy: proxy::Proxy { only: true, ..proxy_at("proxy.example") },
+            bind_interface: "wg0".into(),
+            ..Default::default()
+        };
+        let route = route_to(&settings.proxy, true);
+
+        let options = session_options(&paths, &settings, Some("wg0".into()), None, Some(&route));
+
+        assert_eq!(
+            options.connect.unwrap().proxy_url.as_deref(),
+            Some("socks5://proxy.example:1080")
+        );
+        assert!(options.dht.is_none());
+        assert!(options.listen.is_none());
+        assert!(options.disable_local_service_discovery);
+        assert_eq!(options.bind_device_name.as_deref(), Some("lo"));
+        // HTTP trackers are still announced to, through the proxy.
+        assert!(!options.disable_trackers);
+    }
+
+    /// A torrent of one small file that announces to `tracker`.
+    fn torrent(name: &str, tracker: &str) -> bytes::Bytes {
+        bytes::Bytes::from(format!(
+            "d8:announce{}:{tracker}4:infod6:lengthi1e4:name{}:{name}\
+             12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAAee",
+            tracker.len(),
+            name.len()
+        ))
+    }
+
+    /// An HTTP tracker's reply that hands out one peer.
+    fn tracker_reply(peer: std::net::SocketAddr) -> Vec<u8> {
+        let std::net::IpAddr::V4(ip) = peer.ip() else {
+            panic!("the peer has to be at an IPv4 address");
+        };
+        let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+        body.extend_from_slice(&ip.octets());
+        body.extend_from_slice(&peer.port().to_be_bytes());
+        body.push(b'e');
+        proxy::fake::http_reply(&body)
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let give_up = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(tokio::time::Instant::now() < give_up, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    }
+
+    fn proxied(route: &Route) -> SessionOptions {
+        SessionOptions {
+            connect: Some(ConnectionOptions {
+                proxy_url: Some(route.url.clone()),
+                ..Default::default()
+            }),
+            ..offline(None)
+        }
+    }
+
+    async fn add(session: &Arc<Session>, name: &str, tracker: std::net::SocketAddr) {
+        let file = torrent(name, &format!("http://{tracker}/announce"));
+        let options = librqbit::AddTorrentOptions { overwrite: true, ..Default::default() };
+        session.add_torrent(librqbit::AddTorrent::from_bytes(file), Some(options)).await.unwrap();
+    }
+
+    /// A real engine with a proxy reaches its HTTP tracker, and the peer the
+    /// tracker names, through the proxy and in no other way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn announces_and_peer_connections_go_through_the_proxy() {
+        let (peer, peer_heard) = proxy::fake::server(Vec::new()).await;
+        let (tracker, tracker_heard) = proxy::fake::server(tracker_reply(peer)).await;
+        let login = Some(("ada", "s3cret"));
+        let (socks, asked) = proxy::fake::socks(login).await;
+        let settings = Settings {
+            proxy: proxy::fake::settings(socks, login),
+            ..Default::default()
+        };
+        let route = route_to(&settings.proxy, false);
+        let session = Session::new_with_opts(scratch("proxied").join("dl"), proxied(&route))
+            .await
+            .unwrap();
+
+        add(&session, "proxied", tracker).await;
+
+        let went_to = |place: std::net::SocketAddr| {
+            asked.lock().iter().filter(|target| **target == place.to_string()).count()
+        };
+        until("the tracker was not reached through the proxy", || went_to(tracker) > 0).await;
+        until("the peer was not reached through the proxy", || went_to(peer) > 0).await;
+        until("the tracker heard nothing", || !tracker_heard.lock().is_empty()).await;
+        until("the peer heard nothing", || !peer_heard.lock().is_empty()).await;
+
+        let announce = String::from_utf8_lossy(&tracker_heard.lock()[0]).into_owned();
+        assert!(announce.starts_with("GET /announce?info_hash="), "{announce}");
+        assert!(peer_heard.lock()[0].starts_with(b"\x13BitTorrent protocol"));
+        // Each connection they saw is one the proxy was asked to make.
+        assert!(tracker_heard.lock().len() <= went_to(tracker));
+        assert!(peer_heard.lock().len() <= went_to(peer));
+        until("no connection through the proxy was counted", || {
+            session_summary(&session, &settings).connect_socks > 0
+        })
+        .await;
+        assert_eq!(session_summary(&session, &settings).connect_tcp, 0);
+    }
+
+    /// When the proxy turns the engine away, the announce is not sent some
+    /// other way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxy_that_turns_the_engine_away_is_not_gone_around() {
+        let (tracker, tracker_heard) =
+            proxy::fake::server(proxy::fake::http_reply(b"d8:intervali1800e5:peers0:e")).await;
+        let (socks, asked) = proxy::fake::socks(Some(("ada", "s3cret"))).await;
+        let route = route_to(&proxy::fake::settings(socks, Some(("ada", "guess"))), false);
+        let session = Session::new_with_opts(scratch("turned-away").join("dl"), proxied(&route))
+            .await
+            .unwrap();
+
+        add(&session, "turned-away", tracker).await;
+
+        until("the proxy was never tried", || {
+            asked.lock().iter().any(|note| note == proxy::fake::LOGIN_REFUSED)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(tracker_heard.lock().is_empty(), "the tracker was reached around the proxy");
+        assert!(asked.lock().iter().all(|note| note == proxy::fake::LOGIN_REFUSED));
+    }
+
+    /// With nothing but the proxy, the engine Greenhouse really starts has no
+    /// DHT and no port, and still reaches its HTTP tracker through the proxy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_with_nothing_but_the_proxy_has_no_dht_and_no_port() {
+        let (tracker, tracker_heard) =
+            proxy::fake::server(proxy::fake::http_reply(b"d8:intervali1800e5:peers0:e")).await;
+        let (socks, asked) = proxy::fake::socks(None).await;
+        let paths = scratch_paths("only");
+        let settings = Settings {
+            download_dir: paths.data_dir.join("dl").to_string_lossy().into_owned(),
+            bind_interface: "gh-not-there0".into(),
+            proxy: proxy::Proxy { only: true, ..proxy::fake::settings(socks, None) },
+            ..Default::default()
+        };
+
+        let engine = build_session(&paths, &settings).await.unwrap();
+
+        assert!(engine.warnings.is_empty(), "{:?}", engine.warnings);
+        assert_eq!(engine.bound_interface.as_deref(), Some("lo"));
+        assert!(engine.session.get_dht().is_none());
+        assert_eq!(engine.session.announce_port(), None);
+        let running = Running::new(engine, settings.clone());
+        assert!(running.proxy_only());
+        let summary = session_summary(&running.session, &settings);
+        assert_eq!((summary.dht_nodes, summary.listen_port), (None, None));
+
+        add(&running.session, "only", tracker).await;
+        until("the tracker was not reached through the proxy", || {
+            asked.lock().contains(&tracker.to_string())
+        })
+        .await;
+        until("the tracker heard nothing", || !tracker_heard.lock().is_empty()).await;
+
+        // Greenhouse's own requests take the same way out.
+        let page = format!("http://{tracker}/list");
+        assert!(running.http.get(&page).send().await.is_ok());
+        assert_eq!(asked.lock().iter().filter(|t| **t == tracker.to_string()).count(), 2);
+    }
+
+    /// Feeds, tracker lists, the blocklist and HTTP tracker checks all use
+    /// this client. With a proxy it is tied to no interface, like the
+    /// engine's own, and it has no other way out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn greenhouse_sends_its_own_requests_through_the_proxy() {
+        let (web, heard) = proxy::fake::server(proxy::fake::http_reply(b"a list")).await;
+        let (socks, asked) = proxy::fake::socks(Some(("ada", "s3cret"))).await;
+        let page = format!("http://{web}/list");
+        let through = |password: &'static str| {
+            let settings = proxy::fake::settings(socks, Some(("ada", password)));
+            http_client(Some("gh-not-there0"), Some(&route_to(&settings, false))).unwrap()
+        };
+
+        let response = through("s3cret").get(&page).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "a list");
+        assert_eq!(*asked.lock(), [web.to_string()]);
+        assert!(String::from_utf8_lossy(&heard.lock()[0]).starts_with("GET /list "));
+
+        // Turned away by the proxy, the request goes nowhere.
+        assert!(through("guess").get(&page).send().await.is_err());
+        // Settings that cannot be used reach nothing either.
+        let (nowhere, warnings) = proxy::route(&proxy_at("")).unwrap();
+        assert_eq!(warnings.len(), 1);
+        let blocked = http_client(None, nowhere.as_ref()).unwrap();
+        assert!(blocked.get(&page).send().await.is_err());
+        assert_eq!(heard.lock().len(), 1);
     }
 
     #[test]

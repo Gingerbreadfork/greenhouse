@@ -200,8 +200,13 @@
 
   {#if draft.length === 0}
     <p class="empty">
-      This torrent has no trackers. It can still find peers over DHT, but adding trackers
-      usually connects far faster.
+      {#if store.proxy.only}
+        This torrent has no trackers, and DHT is off while nothing but the proxy is used, so it
+        has no way to find peers. Give it an HTTP tracker.
+      {:else}
+        This torrent has no trackers. It can still find peers over DHT, but adding trackers
+        usually connects far faster.
+      {/if}
     </p>
   {:else}
     <ul class="list">

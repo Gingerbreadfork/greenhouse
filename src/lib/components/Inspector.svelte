@@ -358,7 +358,12 @@
     {:else if tab === 'peers'}
       {#if peerRows.length === 0}
         <p class="lede">
-          No peers connected right now. Adding more trackers is the quickest way to find some.
+          {#if store.proxy.only}
+            No peers connected right now. While nothing but the proxy is used, only HTTP
+            trackers can find some.
+          {:else}
+            No peers connected right now. Adding more trackers is the quickest way to find some.
+          {/if}
         </p>
       {:else}
         <ul class="peers">

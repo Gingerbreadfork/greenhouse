@@ -470,6 +470,7 @@ export const session: SessionSummary = {
   blocked_outgoing: 3,
   connect_tcp: 2914,
   connect_utp: 0,
+  connect_socks: 0,
   connect_errors: 488
 };
 
@@ -491,6 +492,7 @@ export const settings: Settings = {
   peer_limit_per_torrent: 0,
   bind_interface: '',
   blocklist_url: '',
+  proxy: { enabled: false, host: '', port: 1080, username: '', password: '', only: false },
   incomplete_dir: '/home/you/Downloads/.incomplete',
   watch_dir: '',
   skip_types_enabled: true,
@@ -617,7 +619,8 @@ const KEYED: Record<string, string> = {
   'tracker.fernhouse.example': 'https://tracker.fernhouse.example/9f2c41d07ab3/announce',
   'mirror.fernhouse.example': 'https://mirror.fernhouse.example/9f2c41d07ab3/announce',
   'open.oldreel.example': 'udp://open.oldreel.example:6969/announce',
-  'tracker.oldreel.example': 'udp://tracker.oldreel.example:1337/announce'
+  'tracker.oldreel.example': 'udp://tracker.oldreel.example:1337/announce',
+  'tracker2.oldreel.example': 'udp://tracker2.oldreel.example:6969/announce'
 };
 
 /** The tracker addresses a fixture torrent starts with, one for each of its hosts. */
@@ -635,11 +638,20 @@ export function trackersOf(row: TorrentRow): string[] {
 
 const MISSES = ['no reply', 'host not found', 'refused the connection'];
 
+/** Why a UDP tracker is left out while nothing but the proxy is used. */
+export const UDP_OFF = 'UDP trackers are off while nothing but the proxy is used';
+
 /**
  * How the last announce to each tracker of a fixture torrent went. `counted`
- * says whether the trackers have been asked for seeders and leechers.
+ * says whether the trackers have been asked for seeders and leechers, and
+ * `udpOff` whether nothing but the proxy is in use.
  */
-export function statusesOf(row: TorrentRow, trackers: string[], counted: boolean): TrackerStatus[] {
+export function statusesOf(
+  row: TorrentRow,
+  trackers: string[],
+  counted: boolean,
+  udpOff = false
+): TrackerStatus[] {
   const now = Math.floor(Date.now() / 1000);
   const problem = row.tracker_problem;
   return trackers.map((url, i) => {
@@ -655,6 +667,9 @@ export function statusesOf(row: TorrentRow, trackers: string[], counted: boolean
     };
     if (/^wss?:/i.test(url)) {
       return { ...status, status: 'unused', message: 'Only HTTP and UDP trackers are announced to' };
+    }
+    if (udpOff && /^udp:/i.test(url)) {
+      return { ...status, status: 'unused', message: UDP_OFF, counted_at: null };
     }
     if (!row.has_metadata) return status;
     const about = problem?.tracker && url.includes(problem.tracker);

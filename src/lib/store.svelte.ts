@@ -7,6 +7,7 @@ import type {
   CommitResult,
   Label,
   PendingAdd,
+  ProxyInUse,
   SessionSummary,
   Settings,
   TorrentRow
@@ -57,6 +58,7 @@ const EMPTY_SESSION: SessionSummary = {
   blocked_outgoing: 0,
   connect_tcp: 0,
   connect_utp: 0,
+  connect_socks: 0,
   connect_errors: 0
 };
 
@@ -74,6 +76,10 @@ class Store {
   defaultDir = $state('');
   /** The interface traffic is tied to for this run, if any. */
   boundInterface = $state<string | null>(null);
+  /** What the running engine does about the proxy. */
+  proxy = $state.raw<ProxyInUse>({ active: false, only: false });
+  /** Whether this system can turn off everything that goes around a proxy. */
+  proxyOnlySupported = $state(false);
   /** Whether Greenhouse checks for and installs its own updates. */
   selfUpdates = $state(true);
 
@@ -418,6 +424,8 @@ class Store {
     this.platform = boot.platform;
     this.defaultDir = boot.default_download_dir;
     this.boundInterface = boot.bound_interface;
+    this.proxy = boot.proxy;
+    this.proxyOnlySupported = boot.proxy_only_supported;
     this.selfUpdates = boot.self_updates;
     this.appliedNetwork = networkKey(boot.settings);
     for (const warning of boot.warnings) this.toast('Check your network settings', 'bad', warning);
@@ -510,6 +518,7 @@ class Store {
     try {
       const info = await api.restartEngine();
       this.boundInterface = info.bound_interface;
+      this.proxy = info.proxy;
       if (info.warnings.length === 0) this.appliedNetwork = wanted;
       for (const warning of info.warnings) this.toast('Check your network settings', 'bad', warning);
       if (info.warnings.length === 0) this.toast('Network settings applied', 'good');
@@ -558,7 +567,7 @@ class Store {
       this.toast(`${result.name} is already in your list`, 'info');
       return;
     }
-    this.toast(`Added ${result.name}`, 'good', trackerNote(result.tracker_count));
+    this.toast(`Added ${result.name}`, 'good', trackerNote(result.tracker_count, this.proxy.only));
   }
 
   async cancelPending(token: string) {
@@ -804,12 +813,16 @@ function networkKey(s: Settings): string {
     s.transport,
     s.peer_limit_per_torrent,
     s.bind_interface,
-    s.blocklist_url
+    s.blocklist_url,
+    s.proxy
   ]);
 }
 
-function trackerNote(count: number): string {
-  return count > 0 ? `${count} trackers attached` : 'No trackers attached, so it will rely on DHT';
+function trackerNote(count: number, proxyOnly: boolean): string {
+  if (count > 0) return `${count} trackers attached`;
+  return proxyOnly
+    ? 'No trackers attached, and DHT is off, so it has no way to find peers'
+    : 'No trackers attached, so it will rely on DHT';
 }
 
 export function looksLikeSource(text: string): boolean {

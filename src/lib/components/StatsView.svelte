@@ -83,7 +83,9 @@
     <div class="tile">
       <span class="tile-label">Running for</span>
       <span class="tile-value num">{uptime(session.uptime_seconds)}</span>
-      <span class="tile-foot">port {session.listen_port ?? 'not bound'}</span>
+      <span class="tile-foot">
+        {store.proxy.only ? 'not listening' : `port ${session.listen_port ?? 'not bound'}`}
+      </span>
     </div>
   </div>
 
@@ -143,15 +145,19 @@
         <div><dt>Connected peers</dt><dd class="num">{session.peers_live}</dd></div>
         <div><dt>Connecting</dt><dd class="num">{session.peers_connecting}</dd></div>
         <div><dt>Seen in total</dt><dd class="num">{session.peers_seen}</dd></div>
-        <div><dt>DHT nodes</dt><dd class="num">{session.dht_nodes ?? 0}</dd></div>
+        <div><dt>DHT nodes</dt><dd class="num">{store.proxy.only ? 'off' : (session.dht_nodes ?? 0)}</dd></div>
       </dl>
     </section>
 
     <section class="panel">
       <h2>Connections</h2>
       <dl>
-        <div><dt>TCP established</dt><dd class="num">{session.connect_tcp}</dd></div>
-        <div><dt>uTP established</dt><dd class="num">{session.connect_utp}</dd></div>
+        {#if store.proxy.active}
+          <div><dt>Made through the proxy</dt><dd class="num">{session.connect_socks}</dd></div>
+        {:else}
+          <div><dt>TCP established</dt><dd class="num">{session.connect_tcp}</dd></div>
+          <div><dt>uTP established</dt><dd class="num">{session.connect_utp}</dd></div>
+        {/if}
         <div><dt>Failed attempts</dt><dd class="num">{session.connect_errors}</dd></div>
         <div>
           <dt>Blocked</dt>

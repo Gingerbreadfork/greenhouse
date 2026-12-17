@@ -319,7 +319,7 @@
   <footer>
     <span>{store.session.peers_live} peers</span>
     <span class="sep">·</span>
-    <span>{store.session.dht_nodes ?? 0} DHT nodes</span>
+    <span>{store.proxy.only ? 'DHT off' : `${store.session.dht_nodes ?? 0} DHT nodes`}</span>
     <span class="grow"></span>
     <button class="keys" onclick={onshortcuts} title="Keyboard shortcuts">
       <kbd>?</kbd>
