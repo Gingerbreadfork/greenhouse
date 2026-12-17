@@ -1,5 +1,6 @@
 mod activation;
 mod activity;
+mod announces;
 mod background;
 mod commands;
 mod engine;
@@ -10,12 +11,14 @@ mod graphics;
 mod labels;
 mod relocate;
 mod resume;
+mod scrape;
 mod seeding;
 mod supervisor;
 mod settings;
 mod stream;
 mod torrentsrc;
 mod trackercheck;
+mod trackeredit;
 mod watch;
 
 use std::collections::HashMap;
@@ -42,6 +45,8 @@ pub fn run() {
     graphics::settle_webkit();
     fdlimit::raise();
     activation::stash_launch_token();
+    // Before the engine starts, so its first announces are heard.
+    announces::listen();
 
     let mut single_instance =
         tauri_plugin_single_instance::Builder::new().callback(|app, argv, cwd| {
@@ -115,6 +120,7 @@ pub fn run() {
             let disk_paused = supervisor::Holds::load(paths.disk_paused_file());
             let pending_moves = settings::PendingMoves::load(paths.pending_moves_file());
             let unfinished_moves = supervisor::MoveJournal::load(paths.moving_file());
+            let tracker_edits = trackeredit::EditJournal::load(paths.tracker_edits_file());
             let cwd = std::env::current_dir().unwrap_or_default();
 
             app.manage(AppState {
@@ -134,6 +140,8 @@ pub fn run() {
                 moving: Mutex::new(HashMap::new()),
                 unfinished_moves: Mutex::new(unfinished_moves),
                 move_gate: tokio::sync::Mutex::new(()),
+                tracker_edits: Mutex::new(tracker_edits),
+                editing_trackers: tokio::sync::Mutex::new(()),
                 activity: Mutex::new(activity),
                 stream,
                 startup_warnings,
@@ -147,6 +155,7 @@ pub fn run() {
             }
             commands::restore_queue(app.handle());
             resume::clear_leftovers(&app.state::<AppState>());
+            tauri::async_runtime::block_on(commands::finish_tracker_edits(&app.state::<AppState>()));
             supervisor::resume_moves(app.handle());
             spawn_ticker(app.handle().clone());
             refresh_stale_blocklist(app.handle().clone());
@@ -191,6 +200,9 @@ pub fn run() {
             commands::apply_trackers,
             commands::apply_trackers_to_all,
             commands::apply_trackers_many,
+            commands::scrape_trackers,
+            commands::preview_tracker_edit,
+            commands::edit_trackers,
             commands::magnet_link,
             commands::torrent_file_name,
             commands::save_torrent_file,

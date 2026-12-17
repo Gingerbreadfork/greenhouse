@@ -1,6 +1,16 @@
 import pkg from '../../package.json';
-import { activity, detail, feedStatus, session, settings, torrents } from '../fixtures';
+import {
+  activity,
+  detail,
+  feedStatus,
+  session,
+  settings,
+  statusesOf,
+  torrents,
+  trackersOf
+} from '../fixtures';
 import { detailOf, pickFiles, piecesOf } from '../pieces';
+import type { TorrentRow, TrackerEdit } from '../../src/lib/types';
 
 const empty = typeof location !== 'undefined' && location.search.includes('empty');
 let live = empty ? [] : torrents.map((t) => ({ ...t }));
@@ -14,6 +24,85 @@ const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** How long a move asked for in the preview shows as under way. */
 export const MOVE_TAKES = 6000;
+
+/** How long each torrent takes when trackers are rewritten in the preview. */
+export const EDIT_TAKES = 220;
+
+/** Each torrent's trackers once they have been looked at or changed, by id. */
+const trackerLists = new Map<number, string[]>();
+/** Torrents whose trackers have been asked for seeders and leechers. */
+const counted = new Set<number>();
+
+function trackersNow(row: TorrentRow): string[] {
+  if (!trackerLists.has(row.id)) trackerLists.set(row.id, trackersOf(row));
+  return trackerLists.get(row.id)!;
+}
+
+const hostOf = (url: string) => url.replace(/^[a-z]+:\/\//i, '').split(/[/:?#]/)[0].toLowerCase();
+
+/** Gives a torrent new trackers, and drops a problem that was about one it has lost. */
+function setTrackers(id: number, list: string[]) {
+  trackerLists.set(id, list);
+  const hosts = [...new Set(list.map(hostOf))].sort();
+  live = live.map((t) => {
+    if (t.id !== id) return t;
+    const problem = t.tracker_problem;
+    const gone = problem?.tracker ? !hosts.includes(problem.tracker) : problem !== null;
+    return {
+      ...t,
+      tracker_hosts: hosts,
+      tracker_count: list.length,
+      tracker_problem: gone ? null : problem
+    };
+  });
+}
+
+const isTrackerAddress = (text: string) =>
+  /^(https?|udp|wss?):\/\/[^/\s,;]+(\/[^\s,;]*)?$/i.test(text);
+
+/** What an edit comes to for each torrent it matches, as the engine works it out. */
+function planEdit(edit: TrackerEdit) {
+  const rows = live.filter((t) => t.state !== 'moving' && (!edit.ids || edit.ids.includes(t.id)));
+  const plans: {
+    row: TorrentRow;
+    trackers?: string[];
+    changes: { before: string; after: string | null }[];
+    skip?: string;
+  }[] = [];
+  for (const row of rows) {
+    const kept: string[] = [];
+    const changes: { before: string; after: string | null }[] = [];
+    let skip: string | undefined;
+    for (const tracker of trackersNow(row)) {
+      if (!tracker.includes(edit.find)) {
+        kept.push(tracker);
+      } else if (edit.remove) {
+        changes.push({ before: tracker, after: null });
+      } else {
+        const after = tracker.split(edit.find).join(edit.replace);
+        if (after === tracker) kept.push(tracker);
+        else if (!isTrackerAddress(after)) skip ??= `${after} would not be a tracker address`;
+        else {
+          kept.push(after);
+          changes.push({ before: tracker, after });
+        }
+      }
+    }
+    if (!skip && changes.length === 0) continue;
+    if (!skip && row.private && kept.length === 0) {
+      skip = 'it is private, and this would leave it with no tracker';
+    }
+    plans.push(skip ? { row, changes: [], skip } : { row, trackers: [...new Set(kept)], changes });
+  }
+  return plans;
+}
+
+function checkEdit(edit: TrackerEdit) {
+  if (!edit.find) throw new Error('Type the part of the tracker address to look for.');
+  if (!edit.remove && !edit.replace) {
+    throw new Error('Type what to put in its place, or choose to remove the tracker.');
+  }
+}
 
 /** Whether a torrent's files are in a folder, or in its own folder inside it. */
 function isIn(t: { name: string; output_folder: string }, folder: string): boolean {
@@ -105,7 +194,66 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
     case 'torrent_detail': {
       const row = live.find((t) => t.id === args?.id);
       if (!row) throw new Error('no such torrent');
-      return { ...detail, id: row.id, ...detailOf(row) } as T;
+      const trackers = trackersNow(row);
+      return {
+        ...detail,
+        id: row.id,
+        ...detailOf(row),
+        trackers,
+        tracker_status: statusesOf(row, trackers, counted.has(row.id))
+      } as T;
+    }
+    case 'scrape_trackers': {
+      const row = live.find((t) => t.id === args?.id);
+      if (!row) throw new Error('that torrent is no longer in the session');
+      if (!counted.has(row.id) || args?.force) await delay(900);
+      counted.add(row.id);
+      return statusesOf(row, trackersNow(row), true) as T;
+    }
+    case 'preview_tracker_edit': {
+      const edit = args?.edit as TrackerEdit;
+      checkEdit(edit);
+      const plans = planEdit(edit);
+      const changing = plans.filter((plan) => plan.trackers);
+      return {
+        torrents: changing.length,
+        trackers: changing.reduce((sum, plan) => sum + plan.changes.length, 0),
+        private: changing.filter((plan) => plan.row.private).length,
+        bare: changing.filter((plan) => plan.trackers!.length === 0).length,
+        // One from each torrent first, as the engine picks them.
+        examples: [
+          ...changing.map((plan) => ({ name: plan.row.name, ...plan.changes[0] })),
+          ...changing.flatMap((plan) =>
+            plan.changes.slice(1).map((change) => ({ name: plan.row.name, ...change }))
+          )
+        ].slice(0, 5),
+        skipped: plans
+          .filter((plan) => plan.skip)
+          .map((plan) => ({ name: plan.row.name, reason: plan.skip! }))
+      } as T;
+    }
+    case 'edit_trackers': {
+      const edit = args?.edit as TrackerEdit;
+      checkEdit(edit);
+      const plans = planEdit(edit);
+      const changing = plans.filter((plan) => plan.trackers);
+      let trackers = 0;
+      for (const [index, plan] of changing.entries()) {
+        await delay(EDIT_TAKES);
+        setTrackers(plan.row.id, plan.trackers!);
+        trackers += plan.changes.length;
+        listeners.get('greenhouse://tracker-edit')?.({
+          payload: { done: index + 1, total: changing.length }
+        });
+      }
+      return {
+        changed: changing.length,
+        trackers,
+        skipped: plans
+          .filter((plan) => plan.skip)
+          .map((plan) => ({ name: plan.row.name, reason: plan.skip! })),
+        failed: []
+      } as T;
     }
     case 'torrent_pieces': {
       const row = live.find((t) => t.id === args?.id);
@@ -141,8 +289,19 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         pending: false,
         already: false
       } as T;
-    case 'apply_trackers':
-      return { id: args?.id, tracker_count: 20, added: 6 } as T;
+    case 'apply_trackers': {
+      const row = live.find((t) => t.id === args?.id);
+      if (!row) throw new Error('that torrent is no longer in the session');
+      const before = trackersNow(row);
+      const asked: string[] = args?.trackers ?? [];
+      const next = args?.replace ? asked : [...new Set([...before, ...asked])];
+      setTrackers(row.id, next);
+      return {
+        id: row.id,
+        tracker_count: next.length,
+        added: Math.max(0, next.length - before.length)
+      } as T;
+    }
     case 'apply_trackers_to_all':
       return { changed: live.length, unchanged: 0, skipped_private: 0, failed: 0, error: null } as T;
     case 'apply_trackers_many':

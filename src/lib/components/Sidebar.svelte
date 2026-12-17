@@ -66,18 +66,30 @@
     store.view = 'torrents';
   }
 
+  /** Shows only the torrents with a tracker problem, or stops doing so. */
+  function byTrouble() {
+    store.troubleFilter = !(store.view === 'torrents' && store.troubleFilter);
+    store.view = 'torrents';
+  }
+
   function fold(group: Group) {
     const next = folded.includes(group) ? folded.filter((g) => g !== group) : [...folded, group];
     store.patchSettings({ sidebar_folded: next });
   }
 </script>
 
-{#snippet heading(group: Group, title: string, filtering: boolean)}
+{#snippet heading(group: Group, title: string, filtering: boolean, trouble = 0)}
   <button class="fold" aria-expanded={!folded.includes(group)} onclick={() => fold(group)}>
     <span class={['chev', { open: !folded.includes(group) }]}>
       <Icon name="chevronRight" size={11} stroke={2.2} />
     </span>
     <span class="label">{title}</span>
+    {#if trouble > 0 && folded.includes(group)}
+      <span class="warn" title="Torrents with tracker problems">
+        <Icon name="alert" size={11} />
+        <span class="num">{trouble}</span>
+      </span>
+    {/if}
     {#if filtering && folded.includes(group)}
       <span class="dot" title="Filtering the list"></span>
     {/if}
@@ -164,10 +176,32 @@
       {#if store.trackerHosts.length > 0}
         <section class="group" aria-label="Trackers">
           <div class="group-head">
-            {@render heading('trackers', 'Trackers', store.trackerFilter !== null)}
+            {@render heading(
+              'trackers',
+              'Trackers',
+              store.trackerFilter !== null || store.troubleFilter,
+              store.troubleCount
+            )}
           </div>
           {#if !folded.includes('trackers')}
             <ul class="filters sub">
+              {#if store.troubleCount > 0 || store.troubleFilter}
+                {@const on = store.view === 'torrents' && store.troubleFilter}
+                <li>
+                  <button
+                    class={['item', 'trouble', { on, muted: store.troubleCount === 0 }]}
+                    aria-pressed={on}
+                    title="Torrents a tracker has turned down, or whose trackers do not answer"
+                    onclick={byTrouble}
+                  >
+                    <Icon name="alert" size={14} />
+                    <span class="label">Tracker problems</span>
+                    {#if store.troubleCount > 0}
+                      <span class="count num">{store.troubleCount}</span>
+                    {/if}
+                  </button>
+                </li>
+              {/if}
               {#each hosts as h (h.host)}
                 {@const on = store.view === 'torrents' && store.trackerFilter === h.host}
                 <li>
@@ -399,6 +433,19 @@
   .manage.on { background: var(--surface-hi); color: var(--accent); }
 
   .sub .item { height: 26px; font-size: 12px; }
+
+  .item.trouble :global(svg),
+  .item.trouble.on :global(svg) { color: var(--alarm); }
+
+  .warn {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--alarm);
+  }
   .blank { width: 14px; flex: none; }
   .host { padding-left: 2px; }
 

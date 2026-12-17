@@ -41,6 +41,35 @@ export interface TorrentRow {
   label: string | null;
   /** The hosts its trackers are on, sorted, each once. */
   tracker_hosts: string[];
+  /** What is wrong between it and its trackers, while it is running. */
+  tracker_problem: TrackerProblem | null;
+}
+
+/** What stands between a running torrent and its trackers. */
+export interface TrackerProblem {
+  /** The tracker does not know it, turned it down for another reason, or none answered. */
+  kind: 'unregistered' | 'rejected' | 'unreachable';
+  /** The tracker's own words, or what happened when none answered. */
+  message: string;
+  /** The host of the tracker it is about, when it is about one. */
+  tracker: string | null;
+}
+
+/** One tracker of a torrent with how its last announce went. */
+export interface TrackerStatus {
+  url: string;
+  /** Unused is a tracker the engine does not announce this torrent to. */
+  status: 'working' | 'rejected' | 'silent' | 'waiting' | 'unused';
+  /** The tracker's own words, why it gave no answer, or why it is not used. */
+  message: string | null;
+  /** A refusal that means the tracker does not know the torrent. */
+  unregistered: boolean;
+  /** When it last answered or failed to, in seconds since 1970. */
+  at: number | null;
+  seeders: number | null;
+  leechers: number | null;
+  /** When it was last asked for those counts, whether or not it gave any. */
+  counted_at: number | null;
 }
 
 export interface SessionSummary {
@@ -90,6 +119,8 @@ export interface TorrentDetail {
   piece_size: number;
   files: TorrentFileEntry[];
   trackers: string[];
+  /** The same trackers with how the last announce to each went. */
+  tracker_status: TrackerStatus[];
   peers: Record<string, unknown>;
   added_source: string | null;
 }
@@ -202,7 +233,15 @@ export interface Bootstrap {
 export interface ActivityEntry {
   /** Seconds since 1970. */
   at: number;
-  kind: 'added' | 'failed' | 'finished' | 'stopped' | 'moved' | 'waiting' | 'resumed';
+  kind:
+    | 'added'
+    | 'failed'
+    | 'finished'
+    | 'stopped'
+    | 'moved'
+    | 'trackers'
+    | 'waiting'
+    | 'resumed';
   title: string;
   detail: string | null;
 }
@@ -362,4 +401,47 @@ export interface BulkApplyResult {
   failed: number;
   /** Why the last of those failed. */
   error: string | null;
+}
+
+/** A change to make to every tracker address that contains some text. */
+export interface TrackerEdit {
+  /** The torrents to look through. Null is every torrent. */
+  ids: number[] | null;
+  /** Take the matching trackers off, rather than rewrite them. */
+  remove: boolean;
+  find: string;
+  /** What takes the place of `find`. Not used when removing. */
+  replace: string;
+}
+
+/** A torrent an edit matched but cannot or could not be made to. */
+export interface EditNote {
+  name: string;
+  reason: string;
+}
+
+/** What an edit of tracker addresses would do, before it is made. */
+export interface TrackerEditPreview {
+  /** Torrents whose trackers would change. */
+  torrents: number;
+  /** Tracker addresses that would be rewritten or removed across them. */
+  trackers: number;
+  /** How many of those torrents are private. */
+  private: number;
+  /** How many of them would be left with no tracker at all. */
+  bare: number;
+  /** The first few changes. Nothing after means the tracker is removed. */
+  examples: { name: string; before: string; after: string | null }[];
+  /** Torrents that match but would be left alone, each with the reason. */
+  skipped: EditNote[];
+}
+
+/** What an edit of tracker addresses did. */
+export interface TrackerEditResult {
+  changed: number;
+  trackers: number;
+  /** Torrents that matched but were left alone, each with the reason. */
+  skipped: EditNote[];
+  /** Torrents the change could not be made to, which keep their trackers. */
+  failed: EditNote[];
 }

@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import Sidebar from './Sidebar.svelte';
 import { NO_LABEL } from '../labels';
 import { store } from '../store.svelte';
+import { listeners } from '../../../preview/mocks/core';
 
 beforeAll(() => store.init());
 
@@ -19,17 +20,17 @@ describe('Sidebar', () => {
     expect(store.visible).toHaveLength(3);
     expect(linux.getAttribute('aria-pressed')).toBe('true');
 
-    await fireEvent.click(labels.getByRole('button', { name: 'No label 4' }));
+    await fireEvent.click(labels.getByRole('button', { name: 'No label 6' }));
     expect(store.labelFilter).toBe(NO_LABEL);
-    expect(store.visible).toHaveLength(4);
+    expect(store.visible).toHaveLength(6);
 
-    await fireEvent.click(labels.getByRole('button', { name: 'No label 4' }));
+    await fireEvent.click(labels.getByRole('button', { name: 'No label 6' }));
     expect(store.labelFilter).toBeNull();
   });
 
   it('keeps a state filter while a tracker is picked', async () => {
     show();
-    await fireEvent.click(screen.getByRole('button', { name: 'Seeding 2' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Seeding 3' }));
     await fireEvent.click(screen.getByRole('button', { name: 'tracker.blender.example 3' }));
     expect(store.visible.map((t) => t.name)).toEqual([
       'Cosmos Laundromat — open movie source files'
@@ -41,7 +42,10 @@ describe('Sidebar', () => {
     show();
     const trackers = within(screen.getByRole('region', { name: 'Trackers' }));
     const total = store.trackerHosts.length;
-    const hosts = () => trackers.getAllByRole('button', { pressed: false }).length;
+    const hosts = () =>
+      trackers
+        .getAllByRole('button', { pressed: false })
+        .filter((button) => !button.textContent?.includes('Tracker problems')).length;
     expect(total).toBeGreaterThan(5);
     expect(hosts()).toBe(5);
 
@@ -55,6 +59,51 @@ describe('Sidebar', () => {
     await waitFor(() => expect(trackers.getAllByRole('button', { pressed: true })).toHaveLength(1));
     expect(hosts()).toBe(5);
     store.trackerFilter = null;
+  });
+
+  it('finds the torrents with tracker problems, while there are any', async () => {
+    show();
+    const trackers = within(screen.getByRole('region', { name: 'Trackers' }));
+    const problems = trackers.getByRole('button', { name: 'Tracker problems 2' });
+    expect(problems.getAttribute('aria-pressed')).toBe('false');
+
+    await fireEvent.click(problems);
+    expect(store.visible.map((t) => t.tracker_problem?.kind)).toEqual([
+      'unregistered',
+      'unreachable'
+    ]);
+    expect(problems.getAttribute('aria-pressed')).toBe('true');
+
+    // It narrows what the other filters leave.
+    await fireEvent.click(screen.getByRole('button', { name: 'Seeding 3' }));
+    expect(store.visible).toHaveLength(1);
+    store.filter = 'all';
+
+    await fireEvent.click(problems);
+    expect(store.troubleFilter).toBe(false);
+
+    const tick = (torrents: typeof store.torrents) =>
+      listeners.get('greenhouse://tick')?.({
+        payload: { torrents, pending: [], session: store.session }
+      });
+    const before = store.torrents;
+    tick(before.map((t) => ({ ...t, tracker_problem: null })));
+    await waitFor(() => expect(trackers.queryByRole('button', { name: /Tracker problems/ })).toBeNull());
+    tick(before);
+    await waitFor(() =>
+      expect(trackers.queryByRole('button', { name: 'Tracker problems 2' })).not.toBeNull()
+    );
+  });
+
+  it('says on a folded group that there are tracker problems inside', async () => {
+    show();
+    const fold = screen.getByRole('button', { name: 'Trackers' });
+    expect(screen.queryByTitle('Torrents with tracker problems')).toBeNull();
+    await fireEvent.click(fold);
+    await waitFor(() => expect(store.settings?.sidebar_folded).toEqual(['trackers']));
+    expect(screen.getByTitle('Torrents with tracker problems').textContent).toContain('2');
+    await fireEvent.click(screen.getByRole('button', { name: /^Trackers/ }));
+    await waitFor(() => expect(store.settings?.sidebar_folded).toEqual([]));
   });
 
   it('remembers a group that is folded away', async () => {

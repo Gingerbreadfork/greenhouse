@@ -1,4 +1,4 @@
-import type { SessionSummary, Settings, TorrentRow } from '../src/lib/types';
+import type { SessionSummary, Settings, TorrentRow, TrackerStatus } from '../src/lib/types';
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
@@ -50,7 +50,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-linux',
-    tracker_hosts: ['torrent.ubuntu.com', ...OPEN]
+    tracker_hosts: ['torrent.ubuntu.com', ...OPEN],
+    tracker_problem: null
   },
   {
     id: 2,
@@ -79,7 +80,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-films',
-    tracker_hosts: ['tracker.blender.example', ...OPEN, ...IPV6]
+    tracker_hosts: ['tracker.blender.example', ...OPEN, ...IPV6],
+    tracker_problem: null
   },
   {
     id: 3,
@@ -108,7 +110,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-linux',
-    tracker_hosts: ['bttracker.debian.org', ...OPEN]
+    tracker_hosts: ['bttracker.debian.org', ...OPEN],
+    tracker_problem: null
   },
   {
     id: 4,
@@ -137,7 +140,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-films',
-    tracker_hosts: ['tracker.blender.example', ...OPEN.slice(0, 5)]
+    tracker_hosts: ['tracker.blender.example', ...OPEN.slice(0, 5)],
+    tracker_problem: null
   },
   {
     id: 5,
@@ -166,7 +170,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: null,
-    tracker_hosts: OPEN
+    tracker_hosts: OPEN,
+    tracker_problem: null
   },
   {
     id: 6,
@@ -195,7 +200,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-archive',
-    tracker_hosts: ['bt1.archive.org', 'bt2.archive.org']
+    tracker_hosts: ['bt1.archive.org', 'bt2.archive.org'],
+    tracker_problem: null
   },
   {
     id: 7,
@@ -224,7 +230,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: null,
-    tracker_hosts: [...OPEN, ...IPV6]
+    tracker_hosts: [...OPEN, ...IPV6],
+    tracker_problem: null
   },
   {
     id: 8,
@@ -253,7 +260,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-archive',
-    tracker_hosts: ['bt1.archive.org', ...OPEN]
+    tracker_hosts: ['bt1.archive.org', ...OPEN],
+    tracker_problem: null
   },
   {
     id: 9,
@@ -282,7 +290,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-linux',
-    tracker_hosts: ['torrent.fedoraproject.org', ...OPEN]
+    tracker_hosts: ['torrent.fedoraproject.org', ...OPEN],
+    tracker_problem: null
   },
   {
     id: 10,
@@ -311,7 +320,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: true,
     queued: false,
     label: null,
-    tracker_hosts: OPEN
+    tracker_hosts: OPEN,
+    tracker_problem: null
   },
   {
     id: 11,
@@ -340,7 +350,8 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: false,
     label: 'label-films',
-    tracker_hosts: ['tracker.blender.example', ...OPEN]
+    tracker_hosts: ['tracker.blender.example', ...OPEN],
+    tracker_problem: null
   },
   {
     id: 12,
@@ -369,7 +380,76 @@ export const torrents: TorrentRow[] = [
     waiting_for_space: false,
     queued: true,
     label: null,
-    tracker_hosts: OPEN
+    tracker_hosts: OPEN,
+    tracker_problem: null
+  },
+  {
+    id: 13,
+    info_hash: '7e57ab1e7e57ab1e7e57ab1e7e57ab1e7e57ab1e',
+    name: 'Fernhouse Sessions — live at the conservatory (FLAC)',
+    state: 'seeding',
+    error: null,
+    progress: 1,
+    progress_bytes: 1.4 * GB,
+    total_bytes: 1.4 * GB,
+    uploaded_bytes: 3.9 * GB,
+    download_speed: 0,
+    upload_speed: 0,
+    eta_seconds: null,
+    peers_live: 0,
+    peers_connecting: 0,
+    peers_queued: 0,
+    peers_seen: 9,
+    finished: true,
+    output_folder: '/home/you/Audio',
+    tracker_count: 2,
+    private: true,
+    ratio: 2.79,
+    has_metadata: true,
+    stopped: false,
+    waiting_for_space: false,
+    queued: false,
+    label: null,
+    tracker_hosts: ['mirror.fernhouse.example', 'tracker.fernhouse.example'],
+    tracker_problem: {
+      kind: 'unregistered',
+      message: 'Unregistered torrent',
+      tracker: 'tracker.fernhouse.example'
+    }
+  },
+  {
+    id: 14,
+    info_hash: 'c0ffee11c0ffee11c0ffee11c0ffee11c0ffee11',
+    name: 'Tears of Steel (2012) open movie 4K',
+    state: 'downloading',
+    error: null,
+    progress: 0.52,
+    progress_bytes: 3.3 * GB,
+    total_bytes: 6.3 * GB,
+    uploaded_bytes: 120 * MB,
+    download_speed: 0,
+    upload_speed: 0,
+    eta_seconds: null,
+    peers_live: 0,
+    peers_connecting: 0,
+    peers_queued: 0,
+    peers_seen: 14,
+    finished: false,
+    output_folder: '/home/you/Downloads',
+    tracker_count: 3,
+    private: false,
+    ratio: 0.04,
+    has_metadata: true,
+    stopped: false,
+    waiting_for_space: false,
+    queued: false,
+    label: null,
+    tracker_hosts: ['open.oldreel.example', 'tracker.oldreel.example', 'tracker2.oldreel.example'],
+    tracker_problem: {
+      kind: 'unreachable',
+      message: 'none of its 3 trackers answered',
+      tracker: null
+    }
   }
 ];
 
@@ -532,6 +612,92 @@ export const settings: Settings = {
   ]
 };
 
+/** Trackers whose address is not the plain one for their host, by host. */
+const KEYED: Record<string, string> = {
+  'tracker.fernhouse.example': 'https://tracker.fernhouse.example/9f2c41d07ab3/announce',
+  'mirror.fernhouse.example': 'https://mirror.fernhouse.example/9f2c41d07ab3/announce',
+  'open.oldreel.example': 'udp://open.oldreel.example:6969/announce',
+  'tracker.oldreel.example': 'udp://tracker.oldreel.example:1337/announce'
+};
+
+/** The tracker addresses a fixture torrent starts with, one for each of its hosts. */
+export function trackersOf(row: TorrentRow): string[] {
+  const packed = settings.packs.flatMap((pack) => pack.trackers);
+  return row.tracker_hosts
+    .map(
+      (host) =>
+        KEYED[host] ??
+        packed.find((url) => url.includes(`//${host}:`) || url.includes(`//${host}/`)) ??
+        `https://${host}/announce`
+    )
+    .sort();
+}
+
+const MISSES = ['no reply', 'host not found', 'refused the connection'];
+
+/**
+ * How the last announce to each tracker of a fixture torrent went. `counted`
+ * says whether the trackers have been asked for seeders and leechers.
+ */
+export function statusesOf(row: TorrentRow, trackers: string[], counted: boolean): TrackerStatus[] {
+  const now = Math.floor(Date.now() / 1000);
+  const problem = row.tracker_problem;
+  return trackers.map((url, i) => {
+    const status: TrackerStatus = {
+      url,
+      status: 'waiting',
+      message: null,
+      unregistered: false,
+      at: null,
+      seeders: null,
+      leechers: null,
+      counted_at: counted ? now : null
+    };
+    if (/^wss?:/i.test(url)) {
+      return { ...status, status: 'unused', message: 'Only HTTP and UDP trackers are announced to' };
+    }
+    if (!row.has_metadata) return status;
+    const about = problem?.tracker && url.includes(problem.tracker);
+    if (problem && problem.kind !== 'unreachable') {
+      if (about) {
+        return {
+          ...status,
+          status: 'rejected',
+          message: problem.message,
+          unregistered: problem.kind === 'unregistered',
+          at: now - 340
+        };
+      }
+      if (row.private) {
+        return {
+          ...status,
+          status: 'unused',
+          message: 'A private torrent is announced to one of its trackers only'
+        };
+      }
+    }
+    // A fixed few miss, so the preview looks the same on every run.
+    if (problem?.kind === 'unreachable' || i % 5 === 3) {
+      return { ...status, status: 'silent', message: MISSES[i % MISSES.length], at: now - 95 - i * 40 };
+    }
+    if (row.private && i > 0) {
+      return {
+        ...status,
+        status: 'unused',
+        message: 'A private torrent is announced to one of its trackers only'
+      };
+    }
+    const counts = counted && i % 4 !== 2;
+    return {
+      ...status,
+      status: 'working',
+      at: now - 60 - i * 170,
+      seeders: counts ? 6 + ((row.id * 37 + i * 53) % 480) : null,
+      leechers: counts ? (row.id * 11 + i * 7) % 40 : null
+    };
+  });
+}
+
 const file = (index: number, name: string, length: number, done: number) => ({
   index,
   name,
@@ -612,6 +778,7 @@ const ago = (minutes: number) => Math.floor(Date.now() / 1000) - minutes * 60;
 
 export const activity = [
   { at: ago(4), kind: 'added', title: 'archlinux-2026.09.01-x86_64.iso', detail: 'Added from the feed Arch Linux releases' },
+  { at: ago(12), kind: 'trackers', title: '6 torrents', detail: '6 trackers on tracker.blender.example rewritten' },
   { at: ago(21), kind: 'waiting', title: 'OpenStreetMap — planet extract, Europe (PBF)', detail: '812 MB free on /home/you/Media, less than the 1.0 GB to keep free' },
   { at: ago(38), kind: 'finished', title: 'debian-13.1.0-amd64-netinst.iso', detail: null },
   { at: ago(39), kind: 'moved', title: 'debian-13.1.0-amd64-netinst.iso', detail: 'Moved to /home/you/Downloads' },

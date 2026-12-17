@@ -1,6 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import Switch from './Switch.svelte';
+  import ReplaceTrackers from './ReplaceTrackers.svelte';
   import { api } from '../api';
   import { store } from '../store.svelte';
   import { bulkSummary, healthSummary, parseTrackerBlob, uniqueTrackers } from '../trackers';
@@ -16,6 +17,7 @@
   let editing = $state<string | null>(null);
   let buffer = $state('');
   let busy = $state<string | null>(null);
+  let replacing = $state(false);
 
   /** The pack being checked, and each pack's last check with the list it ran on. */
   let checking = $state<string | null>(null);
@@ -192,6 +194,19 @@
     </button>
   </div>
 
+  <div class="master">
+    <div class="master-text">
+      <p class="lead">A passkey has changed, or a tracker has moved or gone?</p>
+      <p>
+        Rewrite its address in every torrent that has it, or take it off them all. You see what
+        would change before anything does.
+      </p>
+    </div>
+    <button class="btn" disabled={store.torrents.length === 0} onclick={() => (replacing = true)}>
+      <Icon name="swap" size={13} /> Replace a tracker…
+    </button>
+  </div>
+
   {#if packs.length === 0}
     <div class="no-packs">
       <Icon name="layers" size={22} stroke={1.4} />
@@ -345,6 +360,16 @@
   </button>
 </section>
 
+{#if replacing}
+  <ReplaceTrackers
+    torrents={null}
+    onclose={() => {
+      replacing = false;
+      store.refresh();
+    }}
+  />
+{/if}
+
 <style>
   .view {
     flex: 1;
@@ -391,6 +416,15 @@
     color: var(--ink-faint);
     line-height: 1.5;
   }
+
+  .master-text .lead {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink);
+  }
+
+  .master-text .lead + p { margin-top: 3px; }
 
   .no-packs {
     display: flex;

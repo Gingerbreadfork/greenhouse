@@ -19,7 +19,11 @@ import type {
   TorrentDetail,
   TorrentPieces,
   TorrentRow,
-  TrackerHealth
+  TrackerEdit,
+  TrackerEditPreview,
+  TrackerEditResult,
+  TrackerHealth,
+  TrackerStatus
 } from './types';
 
 export const api = {
@@ -81,6 +85,12 @@ export const api = {
     invoke<BulkApplyResult>('apply_trackers_to_all', { trackers }),
   applyTrackersMany: (ids: number[], trackers: string[]) =>
     invoke<BulkApplyResult>('apply_trackers_many', { ids, trackers }),
+  /** Asks a torrent's trackers for seeder and leecher counts, at most every few minutes. */
+  scrapeTrackers: (id: number, force: boolean) =>
+    invoke<TrackerStatus[]>('scrape_trackers', { id, force }),
+  previewTrackerEdit: (edit: TrackerEdit) =>
+    invoke<TrackerEditPreview>('preview_tracker_edit', { edit }),
+  editTrackers: (edit: TrackerEdit) => invoke<TrackerEditResult>('edit_trackers', { edit }),
   magnetLink: (id: number) => invoke<string>('magnet_link', { id }),
   torrentFileName: (id: number) => invoke<string>('torrent_file_name', { id }),
   saveTorrentFile: (id: number, path: string) =>

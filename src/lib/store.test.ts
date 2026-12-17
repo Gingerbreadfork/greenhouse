@@ -119,11 +119,55 @@ describe('store', () => {
     store.labelFilter = NO_LABEL;
     expect(names()).toEqual([]);
     store.query = '';
+    store.trackerFilter = null;
     expect(store.visible.length).toBe(store.labelCounts.get(NO_LABEL));
     expect(store.visible.every((t) => t.label === null)).toBe(true);
 
     store.clearFilters();
     expect(store.visible.length).toBe(store.torrents.length);
+  });
+
+  it('finds the torrents with tracker problems, alongside the other filters', () => {
+    const troubled = store.torrents.filter((t) => t.tracker_problem);
+    expect(troubled.map((t) => t.tracker_problem!.kind)).toEqual(['unregistered', 'unreachable']);
+    expect(store.troubleCount).toBe(2);
+
+    store.troubleFilter = true;
+    expect(store.visible).toEqual(troubled);
+    store.filter = 'seeding';
+    expect(store.visible.map((t) => t.name)).toEqual([troubled[0].name]);
+    store.filter = 'all';
+    store.trackerFilter = 'tracker.oldreel.example';
+    expect(store.visible.map((t) => t.name)).toEqual([troubled[1].name]);
+    store.query = 'no torrent is called this';
+    expect(store.visible).toEqual([]);
+    store.query = '';
+
+    // A selected torrent the filter hides is no longer acted on.
+    store.trackerFilter = null;
+    store.troubleFilter = false;
+    const healthy = store.torrents.find((t) => !t.tracker_problem)!;
+    store.selectOnly(healthy.id);
+    store.toggleSelect(troubled[0].id);
+    store.troubleFilter = true;
+    expect(store.selection).toEqual([troubled[0].id]);
+
+    store.clearFilters();
+    expect(store.troubleFilter).toBe(false);
+    expect(store.visible.length).toBe(store.torrents.length);
+    store.clearSelection();
+  });
+
+  it('counts a torrent as troubled only while its row says so', () => {
+    const tick = (torrents: typeof store.torrents) =>
+      listeners.get('greenhouse://tick')?.({
+        payload: { torrents, pending: [], session: store.session }
+      });
+    const before = store.torrents;
+    tick(before.map((t) => ({ ...t, tracker_problem: null })));
+    expect(store.troubleCount).toBe(0);
+    tick(before);
+    expect(store.troubleCount).toBe(2);
   });
 
   it('drops selected torrents a label or tracker filter hides', () => {
@@ -146,7 +190,7 @@ describe('store', () => {
     expect(count('Linux ISOs')).toBe(3);
     expect(count('Open films')).toBe(3);
     expect(count('Archive')).toBe(2);
-    expect(store.labelCounts.get(NO_LABEL)).toBe(4);
+    expect(store.labelCounts.get(NO_LABEL)).toBe(6);
   });
 
   it('lists the trackers torrents came with ahead of the ones from packs', () => {
@@ -215,7 +259,7 @@ describe('store', () => {
     await store.patchSettings({ labels: before.filter((l) => l.id !== archive.id) });
     expect(store.labelFilter).toBeNull();
     // Rows that still name the deleted label count as having none.
-    expect(store.labelCounts.get(NO_LABEL)).toBe(6);
+    expect(store.labelCounts.get(NO_LABEL)).toBe(8);
     expect(store.torrents.every((t) => store.labelOf(t)?.id !== archive.id)).toBe(true);
     await store.refresh();
     expect(store.torrents.every((t) => t.label !== archive.id)).toBe(true);

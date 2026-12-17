@@ -11,18 +11,21 @@ use tauri::{Emitter, Manager};
 use tokio::sync::watch;
 
 use crate::activity::{self, ActivityLog};
+use crate::announces::{self, TrackerStatus};
 use crate::background;
 use crate::engine::{self, SessionSummary, TorrentDetail, TorrentRow};
 use crate::feeds::{self, FeedStatus, FeedsState};
 use crate::labels;
 use crate::relocate;
 use crate::resume;
+use crate::scrape;
 use crate::seeding::SeedLedger;
 use crate::stream::StreamServer;
 use crate::supervisor::{Holds, MoveJournal};
 use crate::settings::{self, Paths, Settings};
 use crate::torrentsrc;
 use crate::trackercheck::{self, TrackerHealth};
+use crate::trackeredit::{self, EditJournal, TrackerEdit};
 
 pub struct AppState {
     pub engine: Arc<engine::EngineSlot>,
@@ -52,6 +55,11 @@ pub struct AppState {
     pub unfinished_moves: Mutex<MoveJournal>,
     /// Held by the move that is using the disk, so they go one at a time.
     pub move_gate: tokio::sync::Mutex<()>,
+    /// Torrents that are out of the session while their trackers change, as
+    /// kept on disk, so quitting does not lose them.
+    pub tracker_edits: Mutex<EditJournal>,
+    /// Held while trackers are rewritten across torrents, one batch at a time.
+    pub editing_trackers: tokio::sync::Mutex<()>,
     pub activity: Mutex<ActivityLog>,
     /// Serves files to a media player while they download.
     pub stream: Option<StreamServer>,
@@ -386,6 +394,7 @@ pub async fn torrent_action(
         }
         // Nothing kept for a torrent outlives it once it is gone for good.
         "forget" | "delete" => {
+            announces::forget(&info_hash);
             state.pending_moves.lock().remove(&info_hash);
             state.queue_paused.lock().remove(&info_hash);
             state.disk_paused.lock().remove(&info_hash);
@@ -1805,8 +1814,14 @@ async fn apply_trackers_inner(
     } else {
         torrentsrc::merge_trackers(&[&existing, &trackers])
     };
-    // Adding it again drops its peers, so not without a reason.
-    if same_trackers(&merged, &existing) {
+    // Adding it again drops its peers, so not without a reason. A list that
+    // replaces the old one is taken as written, capitals included.
+    let unchanged = if replace {
+        merged.iter().collect::<HashSet<_>>() == existing.iter().collect::<HashSet<_>>()
+    } else {
+        same_trackers(&merged, &existing)
+    };
+    if unchanged {
         return Ok(ApplyTrackersResult {
             id,
             tracker_count: existing.len(),
@@ -1825,10 +1840,15 @@ async fn apply_trackers_inner(
                 .map(Bytes::from)
         });
 
+    // Noted on disk first, so the torrent is put back at the next launch if
+    // Greenhouse stops while it is out of the session.
+    let token = restore_token(state, id).await?;
+    state.tracker_edits.lock().insert(RestoreToken { trackers: merged.clone(), ..token.clone() });
     // The files are not touched, so what the engine has verified still holds.
     resume::keep(state, id);
     if let Err(e) = state.session().delete(id.into(), false).await {
         resume::discard(&state.paths, &info_hash);
+        state.tracker_edits.lock().remove(&info_hash);
         return Err(format!("could not detach the torrent: {e}"));
     }
 
@@ -1848,6 +1868,12 @@ async fn apply_trackers_inner(
             // than leaving it detached from the session.
             let restored = attach(state, hash, name, bytes, &existing, place).await.is_ok();
             resume::discard(&state.paths, &info_hash);
+            if restored {
+                state.tracker_edits.lock().remove(&info_hash);
+            } else {
+                // The next launch tries again, with the trackers it had.
+                state.tracker_edits.lock().insert(token);
+            }
             return Err(if restored {
                 format!("Could not add those trackers, so the torrent was left as it was: {e}")
             } else {
@@ -1855,6 +1881,10 @@ async fn apply_trackers_inner(
             });
         }
     };
+
+    state.tracker_edits.lock().remove(&info_hash);
+    let now: Vec<String> = handle.shared().trackers.iter().map(|u| u.to_string()).collect();
+    announces::keep_only(&info_hash, &now);
 
     let tracker_count = handle.shared().trackers.len();
     Ok(ApplyTrackersResult {
@@ -1893,6 +1923,11 @@ struct Place<'a> {
     verified: bool,
 }
 
+/// Lets a test have the engine refuse a torrent, by info hash, whenever one
+/// of its trackers contains some text.
+#[cfg(test)]
+static TURNED_DOWN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
 /// Adds a torrent that announces to exactly `trackers`, from its file when
 /// there is one and from a magnet link otherwise.
 async fn attach(
@@ -1903,6 +1938,12 @@ async fn attach(
     trackers: &[String],
     place: Place<'_>,
 ) -> Result<(usize, Arc<librqbit::ManagedTorrent>), String> {
+    #[cfg(test)]
+    if TURNED_DOWN.lock().iter().any(|(hash, text)| {
+        hash == info_hash && trackers.iter().any(|tracker| tracker.contains(text))
+    }) {
+        return Err("the engine would not take it".into());
+    }
     let folder = Path::new(place.output_folder);
     let resumed = place.verified
         && resume::put_back(state, info_hash, place.only_files, folder).await;
@@ -2039,6 +2080,286 @@ async fn apply_to_each(
         Some(e) if nothing_else => Err(e),
         _ => Ok(result),
     }
+}
+
+/// Puts back torrents that were out of the session for a tracker change when
+/// Greenhouse last stopped. Call before the first tick, which forgets what is
+/// kept for missing torrents.
+pub async fn finish_tracker_edits(state: &AppState) {
+    let tokens = state.tracker_edits.lock().tokens();
+    for token in tokens {
+        let hash = token.info_hash.clone();
+        if in_session(state, &hash) || restore_with(state, token, false).await.is_ok() {
+            state.tracker_edits.lock().remove(&hash);
+        }
+    }
+}
+
+fn in_session(state: &AppState, info_hash: &str) -> bool {
+    librqbit::api::TorrentIdOrHash::parse(info_hash)
+        .is_ok_and(|hash| state.session().get(hash).is_some())
+}
+
+/// How long a tracker's counts stand before it is asked for them again.
+const COUNTS_STAND: Duration = Duration::from_secs(5 * 60);
+
+/// Asks a torrent's trackers how many seeders and leechers they count, over
+/// the interface torrents use, and lists every tracker with what is known of
+/// it. Ones asked a moment ago are not asked again unless `force` says so.
+#[tauri::command]
+pub async fn scrape_trackers(
+    state: tauri::State<'_, AppState>,
+    id: usize,
+    force: bool,
+) -> CmdResult<Vec<TrackerStatus>> {
+    scrape_trackers_inner(&state, id, force, trackercheck::BUDGET).await
+}
+
+async fn scrape_trackers_inner(
+    state: &AppState,
+    id: usize,
+    force: bool,
+    budget: Duration,
+) -> CmdResult<Vec<TrackerStatus>> {
+    let handle = state
+        .session()
+        .get(id.into())
+        .ok_or("that torrent is no longer in the session")?;
+    let info_hash = handle.info_hash();
+    let hash = info_hash.as_string();
+
+    let known = announces::known(&hash);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let fresh = |tracker: &String| {
+        let asked = known.get(tracker).and_then(|k| k.scrape);
+        asked.is_some_and(|s| now.saturating_sub(s.at) < COUNTS_STAND.as_secs())
+    };
+    let due: Vec<String> = handle
+        .shared()
+        .trackers
+        .iter()
+        .map(|tracker| tracker.to_string())
+        .filter(|tracker| announces::can_announce(tracker) && (force || !fresh(tracker)))
+        .collect();
+    if !due.is_empty() {
+        let running = state.engine.get();
+        let (http, device) = (running.http.clone(), running.bound_interface.clone());
+        let counts = scrape::scrape_all(http, device, due.clone(), info_hash.0, budget).await;
+        for (tracker, counts) in due.iter().zip(counts) {
+            announces::note_scrape(&hash, tracker, counts);
+        }
+        // Removed while its trackers were asked, so nothing is kept of it.
+        let away = state.moving.lock().contains_key(&hash)
+            || state.tracker_edits.lock().tokens().iter().any(|t| t.info_hash == hash);
+        if !away && !in_session(state, &hash) {
+            announces::forget(&hash);
+        }
+    }
+    Ok(engine::tracker_statuses(&handle))
+}
+
+/// A torrent an edit matched but cannot or could not be made to.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct EditNote {
+    pub name: String,
+    pub reason: String,
+}
+
+/// One tracker address of one torrent, before and after an edit.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct EditExample {
+    pub name: String,
+    pub before: String,
+    /// None when the tracker is removed.
+    pub after: Option<String>,
+}
+
+/// What an edit of tracker addresses would do, before it is made.
+#[derive(Serialize, Default, Debug)]
+pub struct TrackerEditPreview {
+    /// Torrents whose trackers would change.
+    pub torrents: usize,
+    /// Tracker addresses that would be rewritten or removed across them.
+    pub trackers: usize,
+    /// How many of those torrents are private.
+    pub private: usize,
+    /// How many of them would be left with no tracker at all.
+    pub bare: usize,
+    /// The first few changes.
+    pub examples: Vec<EditExample>,
+    /// Torrents that match but would be left alone, each with the reason.
+    pub skipped: Vec<EditNote>,
+}
+
+/// What an edit of tracker addresses did.
+#[derive(Serialize, Default, Debug)]
+pub struct TrackerEditResult {
+    /// Torrents whose trackers were changed.
+    pub changed: usize,
+    /// Tracker addresses rewritten or removed across them.
+    pub trackers: usize,
+    /// Torrents that matched but were left alone, each with the reason.
+    pub skipped: Vec<EditNote>,
+    /// Torrents the change could not be made to, which keep their trackers.
+    pub failed: Vec<EditNote>,
+}
+
+/// How far along a batch of tracker edits is, as told to the window.
+#[derive(Serialize, Clone)]
+struct EditProgress {
+    done: usize,
+    total: usize,
+}
+
+/// A torrent with what an edit comes to for it.
+struct EditTarget {
+    id: usize,
+    name: String,
+    private: bool,
+    planned: trackeredit::Planned,
+}
+
+const EXAMPLES_SHOWN: usize = 5;
+
+/// The torrents an edit matches, in list order, each with what it would do.
+fn edit_targets(state: &AppState, edit: &TrackerEdit) -> Vec<EditTarget> {
+    let session = state.session();
+    let mut handles: Vec<(usize, Arc<librqbit::ManagedTorrent>)> = match &edit.ids {
+        Some(ids) => ids.iter().filter_map(|id| Some((*id, session.get((*id).into())?))).collect(),
+        None => session.with_torrents(|all| all.map(|(id, handle)| (id, handle.clone())).collect()),
+    };
+    handles.sort_by_key(|(id, _)| *id);
+    handles.dedup_by_key(|(id, _)| *id);
+    handles
+        .into_iter()
+        .filter_map(|(id, handle)| {
+            let trackers: Vec<String> =
+                handle.shared().trackers.iter().map(|u| u.to_string()).collect();
+            let private = engine::is_private(&handle);
+            let planned = trackeredit::plan(edit, &trackers, private);
+            (planned != trackeredit::Planned::Untouched).then(|| EditTarget {
+                id,
+                name: handle.name().unwrap_or_else(|| handle.info_hash().as_string()),
+                private,
+                planned,
+            })
+        })
+        .collect()
+}
+
+/// Says what rewriting or removing a tracker address would change, without
+/// changing anything.
+#[tauri::command(async)]
+pub fn preview_tracker_edit(
+    state: tauri::State<'_, AppState>,
+    edit: TrackerEdit,
+) -> CmdResult<TrackerEditPreview> {
+    preview_edit(&state, &edit)
+}
+
+fn preview_edit(state: &AppState, edit: &TrackerEdit) -> CmdResult<TrackerEditPreview> {
+    edit.check()?;
+    let mut preview = TrackerEditPreview::default();
+    let mut further = Vec::new();
+    for target in edit_targets(state, edit) {
+        match target.planned {
+            trackeredit::Planned::Untouched => {}
+            trackeredit::Planned::Skip(reason) => {
+                preview.skipped.push(EditNote { name: target.name, reason });
+            }
+            trackeredit::Planned::Change { trackers, changes } => {
+                preview.torrents += 1;
+                preview.trackers += changes.len();
+                preview.private += usize::from(target.private);
+                preview.bare += usize::from(trackers.is_empty());
+                let mut examples = changes.into_iter().map(|change| EditExample {
+                    name: target.name.clone(),
+                    before: change.before,
+                    after: change.after,
+                });
+                // One from each torrent first, so the examples are not all alike.
+                preview.examples.extend(examples.next());
+                further.extend(examples.take(EXAMPLES_SHOWN));
+            }
+        }
+    }
+    preview.examples.extend(further);
+    preview.examples.truncate(EXAMPLES_SHOWN);
+    Ok(preview)
+}
+
+/// Rewrites or removes a tracker address in every torrent that has it, one
+/// torrent after another. A torrent the change cannot be made to keeps the
+/// trackers it had, and the rest carry on.
+#[tauri::command]
+pub async fn edit_trackers<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+    edit: TrackerEdit,
+) -> CmdResult<TrackerEditResult> {
+    edit_trackers_inner(&app, &state, edit).await
+}
+
+async fn edit_trackers_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    edit: TrackerEdit,
+) -> CmdResult<TrackerEditResult> {
+    edit.check()?;
+    let _turn = state
+        .editing_trackers
+        .try_lock()
+        .map_err(|_| "Trackers are already being changed. Wait for that to finish.")?;
+
+    let targets = edit_targets(state, &edit);
+    let total = targets
+        .iter()
+        .filter(|t| matches!(t.planned, trackeredit::Planned::Change { .. }))
+        .count();
+    let mut result = TrackerEditResult::default();
+    let mut made = Vec::new();
+    let mut last = String::new();
+    let mut done = 0;
+    for target in targets {
+        let (trackers, changes) = match target.planned {
+            trackeredit::Planned::Untouched => continue,
+            trackeredit::Planned::Skip(reason) => {
+                result.skipped.push(EditNote { name: target.name, reason });
+                continue;
+            }
+            trackeredit::Planned::Change { trackers, changes } => (trackers, changes),
+        };
+        match apply_trackers_inner(state, target.id, trackers, true).await {
+            Ok(_) => {
+                result.changed += 1;
+                result.trackers += changes.len();
+                made.extend(changes);
+                last = target.name;
+            }
+            Err(reason) => {
+                let note = format!("Its trackers could not be changed: {reason}");
+                activity::record(app, "failed", target.name.clone(), Some(note));
+                result.failed.push(EditNote { name: target.name, reason });
+            }
+        }
+        done += 1;
+        let _ = app.emit("greenhouse://tracker-edit", EditProgress { done, total });
+    }
+
+    if result.changed > 0 {
+        let title = match result.changed {
+            1 => last,
+            n => format!("{n} torrents"),
+        };
+        let count = match result.trackers {
+            1 => "1 tracker".to_string(),
+            n => format!("{n} trackers"),
+        };
+        let what = if edit.remove { "removed" } else { "rewritten" };
+        let note = format!("{count} on {} {what}", trackeredit::hosts_phrase(&made));
+        activity::record(app, "trackers", title, Some(note));
+    }
+    Ok(result)
 }
 
 /// The magnet link for a torrent, including every tracker it currently has.
@@ -2278,6 +2599,7 @@ pub async fn forget_torrent(
 pub async fn forget_inner(state: &AppState, id: usize) -> CmdResult<RestoreToken> {
     let token = restore_token(state, id).await?;
     detach(state, id).await?;
+    announces::forget(&token.info_hash);
     Ok(token)
 }
 
@@ -2367,7 +2689,7 @@ pub enum Planned {
     /// `destination` when it finishes.
     Later { destination: String },
     /// Its files move now. The row is the torrent as shown meanwhile.
-    Now(TorrentRow, relocate::Plan),
+    Now(Box<TorrentRow>, relocate::Plan),
 }
 
 /// Works out what moving a torrent into `base` means: which of the files in
@@ -2421,6 +2743,7 @@ pub fn plan_move(state: &AppState, info_hash: &str, base: &Path) -> CmdResult<Pl
         output_folder: target.to_string_lossy().into_owned(),
         download_speed: 0,
         upload_speed: 0,
+        tracker_problem: None,
         ..row
     };
     let plan = relocate::Plan {
@@ -2430,7 +2753,7 @@ pub fn plan_move(state: &AppState, info_hash: &str, base: &Path) -> CmdResult<Pl
         files: files.into_iter().filter(|(_, padding)| !padding).map(|(file, _)| file).collect(),
         own_folder,
     };
-    Ok(Planned::Now(shown, plan))
+    Ok(Planned::Now(Box::new(shown), plan))
 }
 
 /// Whether two paths name the same folder, however each is written.
@@ -2712,6 +3035,8 @@ mod tests {
             moving: Mutex::new(HashMap::new()),
             unfinished_moves: Mutex::new(MoveJournal::load(root.join("moving.json"))),
             move_gate: tokio::sync::Mutex::new(()),
+            tracker_edits: Mutex::new(EditJournal::load(root.join("tracker-edits.json"))),
+            editing_trackers: tokio::sync::Mutex::new(()),
             activity: Mutex::new(ActivityLog::load(root.join("activity.json"))),
             stream: None,
             startup_warnings: vec![],
@@ -5181,7 +5506,7 @@ mod tests {
             let hash = before.info_hash.clone();
             let chosen = state.session().get(id.into()).unwrap().only_files();
             let trackers = trackers_of(&state, id);
-            labels::assign(&state, &[hash.clone()], Some("films")).unwrap();
+            labels::assign(&state, std::slice::from_ref(&hash), Some("films")).unwrap();
             state.queue_paused.lock().insert(hash.clone());
             state.seeding.lock().record(&TorrentRow { uploaded_bytes: 500, ..before.clone() }, 0);
 
@@ -5491,5 +5816,462 @@ mod tests {
             assert_eq!(pieces_held(&state, id), 4, "the files were not checked");
             assert!(MoveJournal::load(kept).is_empty());
         });
+    }
+
+    /// A torrent of one small file with these trackers, private or not. Its
+    /// name gives it an info hash of its own.
+    fn tracked_torrent(name: &str, trackers: &[&str], private: bool) -> Bytes {
+        let tiers: String = trackers.iter().map(|t| format!("l{}:{t}e", t.len())).collect();
+        let first = trackers.first().map(|t| format!("8:announce{}:{t}", t.len()));
+        let flag = if private { "7:privatei1e" } else { "" };
+        Bytes::from(format!(
+            "d{}13:announce-listl{tiers}e4:infod6:lengthi1e4:name{}:{name}\
+             12:piece lengthi16384e6:pieces20:AAAAAAAAAAAAAAAAAAAA{flag}ee",
+            first.unwrap_or_default(),
+            name.len()
+        ))
+    }
+
+    async fn add_tracked(state: &AppState, name: &str, trackers: &[&str], private: bool) -> usize {
+        let torrent = tracked_torrent(name, trackers, private);
+        add_file_with_defaults(state, name.into(), torrent).await.unwrap().id.unwrap()
+    }
+
+    fn replacing(find: &str, replace: &str) -> TrackerEdit {
+        TrackerEdit { ids: None, remove: false, find: find.into(), replace: replace.into() }
+    }
+
+    fn removing(find: &str) -> TrackerEdit {
+        TrackerEdit { ids: None, remove: true, find: find.into(), replace: String::new() }
+    }
+
+    const OLD_KEY: &str = "https://tracker.example/oldkey/announce";
+    const NEW_KEY: &str = "https://tracker.example/newkey/announce";
+    const OPEN_TRACKER: &str = "udp://open.example:6969/announce";
+
+    /// A changed passkey is rewritten in every torrent that carries it,
+    /// private ones included, and nothing else is touched.
+    #[test]
+    fn a_tracker_address_is_rewritten_across_torrents() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("edit-replace", false).await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let public = add_tracked(&state, "edit-public", &[OLD_KEY, OPEN_TRACKER], false).await;
+            let private = add_tracked(&state, "edit-private", &[OLD_KEY], true).await;
+            let other = add_tracked(&state, "edit-other", &[OPEN_TRACKER], false).await;
+            let mut progress = events(&app, "greenhouse://tracker-edit");
+
+            let edit = replacing("/oldkey/", "/newkey/");
+            let preview = preview_edit(&state, &edit).unwrap();
+            assert_eq!((preview.torrents, preview.trackers), (2, 2));
+            assert_eq!((preview.private, preview.bare), (1, 0));
+            assert!(preview.skipped.is_empty());
+            assert_eq!(
+                preview.examples[0],
+                EditExample {
+                    name: "edit-public".into(),
+                    before: OLD_KEY.into(),
+                    after: Some(NEW_KEY.into()),
+                }
+            );
+            assert_eq!(trackers_of(&state, public), vec![OLD_KEY, OPEN_TRACKER]);
+
+            let result = edit_trackers_inner(app.handle(), &state, edit.clone()).await.unwrap();
+
+            assert_eq!((result.changed, result.trackers), (2, 2));
+            assert!(result.skipped.is_empty() && result.failed.is_empty());
+            assert_eq!(trackers_of(&state, public), vec![NEW_KEY, OPEN_TRACKER]);
+            assert_eq!(trackers_of(&state, private), vec![NEW_KEY]);
+            assert_eq!(trackers_of(&state, other), vec![OPEN_TRACKER]);
+            assert_eq!(progress.recv().await.unwrap(), r#"{"done":1,"total":2}"#);
+            assert_eq!(progress.recv().await.unwrap(), r#"{"done":2,"total":2}"#);
+            assert!(state.tracker_edits.lock().tokens().is_empty());
+
+            let log = state.activity.lock().list();
+            assert_eq!(log[0].kind, "trackers");
+            assert_eq!(log[0].title, "2 torrents");
+            assert_eq!(log[0].detail.as_deref(), Some("2 trackers on tracker.example rewritten"));
+
+            // Nothing carries the old key now, so a second go changes nothing.
+            let again = edit_trackers_inner(app.handle(), &state, edit).await.unwrap();
+            assert_eq!(again.changed, 0);
+            assert_eq!(state.activity.lock().list().len(), 1);
+
+            // Only the torrents asked about are looked through.
+            let some = TrackerEdit { ids: Some(vec![private, other]), ..replacing("newkey", "third") };
+            assert_eq!(preview_edit(&state, &some).unwrap().torrents, 1);
+        });
+    }
+
+    /// Removing takes the whole tracker off, and leaves alone a private
+    /// torrent that would have none left.
+    #[test]
+    fn a_tracker_is_removed_but_never_the_last_of_a_private_torrent() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("edit-remove", false).await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let spare = "https://spare.example/key/announce";
+            let public = add_tracked(&state, "remove-public", &[OLD_KEY, OPEN_TRACKER], false).await;
+            let only = add_tracked(&state, "remove-only", &[OLD_KEY], true).await;
+            let two = add_tracked(&state, "remove-two", &[OLD_KEY, spare], true).await;
+            let bare = add_tracked(&state, "remove-bare", &[OLD_KEY], false).await;
+
+            let edit = removing("tracker.example");
+            let preview = preview_edit(&state, &edit).unwrap();
+            assert_eq!((preview.torrents, preview.trackers), (3, 3));
+            assert_eq!((preview.private, preview.bare), (1, 1));
+            assert_eq!(preview.skipped.len(), 1);
+            assert_eq!(preview.skipped[0].name, "remove-only");
+            assert!(preview.skipped[0].reason.contains("private"));
+            assert!(preview.examples.iter().all(|e| e.after.is_none()));
+            assert_eq!(preview.examples.len(), 3);
+
+            let result = edit_trackers_inner(app.handle(), &state, edit).await.unwrap();
+
+            assert_eq!((result.changed, result.trackers), (3, 3));
+            assert_eq!(result.skipped, preview.skipped);
+            assert_eq!(trackers_of(&state, public), vec![OPEN_TRACKER]);
+            assert_eq!(trackers_of(&state, only), vec![OLD_KEY]);
+            assert_eq!(trackers_of(&state, two), vec![spare]);
+            assert!(trackers_of(&state, bare).is_empty());
+            let log = state.activity.lock().list();
+            assert_eq!(log[0].detail.as_deref(), Some("3 trackers on tracker.example removed"));
+        });
+    }
+
+    /// An edit that would leave something that is not a tracker address
+    /// changes nothing and says which torrents it was.
+    #[test]
+    fn an_edit_that_would_break_an_address_is_not_made() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("edit-invalid", false).await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let id = add_tracked(&state, "invalid", &[OLD_KEY], false).await;
+
+            let edit = replacing("https://", "ftp://");
+            let preview = preview_edit(&state, &edit).unwrap();
+            assert_eq!(preview.torrents, 0);
+            assert_eq!(preview.skipped.len(), 1);
+
+            let result = edit_trackers_inner(app.handle(), &state, edit).await.unwrap();
+            assert_eq!(result.changed, 0);
+            assert_eq!(result.skipped[0].name, "invalid");
+            assert!(result.skipped[0].reason.contains("ftp://tracker.example/oldkey/announce"));
+            assert_eq!(trackers_of(&state, id), vec![OLD_KEY]);
+            assert!(state.activity.lock().list().is_empty());
+
+            // Emptying the address is asked for by name, never by leaving a field blank.
+            assert!(preview_edit(&state, &replacing("oldkey", "")).is_err());
+            assert!(edit_trackers_inner(app.handle(), &state, replacing("", "x")).await.is_err());
+            assert_eq!(trackers_of(&state, id), vec![OLD_KEY]);
+        });
+    }
+
+    /// A torrent the engine will not take with its new trackers goes back
+    /// with the ones it had, and the torrents after it are still changed.
+    #[test]
+    fn a_torrent_that_cannot_be_changed_keeps_its_trackers() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("edit-rollback", false).await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let first = add_tracked(&state, "rollback-first", &[OLD_KEY], false).await;
+            let stuck = add_tracked(&state, "rollback-stuck", &[OLD_KEY, OPEN_TRACKER], true).await;
+            let last = add_tracked(&state, "rollback-last", &[OLD_KEY], false).await;
+            let hash = state.session().get(stuck.into()).unwrap().info_hash().as_string();
+            TURNED_DOWN.lock().push((hash, "/newkey/".into()));
+            let mut progress = events(&app, "greenhouse://tracker-edit");
+
+            let edit = replacing("/oldkey/", "/newkey/");
+            let result = edit_trackers_inner(app.handle(), &state, edit).await.unwrap();
+
+            assert_eq!((result.changed, result.trackers), (2, 2));
+            assert_eq!(result.failed.len(), 1);
+            assert_eq!(result.failed[0].name, "rollback-stuck");
+            assert!(result.failed[0].reason.contains("left as it was"), "{:?}", result.failed);
+            assert_eq!(trackers_of(&state, first), vec![NEW_KEY]);
+            assert_eq!(trackers_of(&state, stuck), vec![OLD_KEY, OPEN_TRACKER]);
+            assert_eq!(trackers_of(&state, last), vec![NEW_KEY]);
+            for done in 1..=3 {
+                let said = progress.recv().await.unwrap();
+                assert_eq!(said, format!(r#"{{"done":{done},"total":3}}"#));
+            }
+
+            // It is back as it was, and nothing is left to finish at the next launch.
+            let rows = engine::collect_rows(&state.session());
+            let row = rows.iter().find(|r| r.id == stuck).unwrap();
+            assert!(row.private && row.stopped);
+            assert!(state.tracker_edits.lock().tokens().is_empty());
+            let log = state.activity.lock().list();
+            assert_eq!(log[0].title, "2 torrents");
+            let failed = log.iter().find(|e| e.kind == "failed").unwrap();
+            assert_eq!(failed.title, "rollback-stuck");
+        });
+    }
+
+    /// A torrent that was out of the session for a tracker change when
+    /// Greenhouse stopped is put back at the next launch, with the change made.
+    #[test]
+    fn a_tracker_change_cut_short_is_finished_at_the_next_launch() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("edit-journal").await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let id = add_tracked(&state, "journal", &[OLD_KEY], false).await;
+            let hash = engine::collect_rows(&state.session())[0].info_hash.clone();
+
+            // As it is left when Greenhouse stops between taking it out and putting it back.
+            let token = restore_token(&state, id).await.unwrap();
+            let noted = RestoreToken { trackers: vec![NEW_KEY.into()], ..token };
+            state.tracker_edits.lock().insert(noted);
+            detach(&state, id).await.unwrap();
+            assert!(engine::collect_rows(&state.session()).is_empty());
+
+            *state.tracker_edits.lock() = EditJournal::load(root.join("tracker-edits.json"));
+            finish_tracker_edits(&state).await;
+
+            let rows = engine::collect_rows(&state.session());
+            assert_eq!((rows.len(), rows[0].id), (1, id));
+            assert_eq!(rows[0].info_hash, hash);
+            assert!(rows[0].stopped);
+            assert_eq!(trackers_of(&state, id), vec![NEW_KEY]);
+            assert!(EditJournal::load(root.join("tracker-edits.json")).tokens().is_empty());
+
+            // One that made it back on its own is only crossed off.
+            let token = restore_token(&state, id).await.unwrap();
+            state.tracker_edits.lock().insert(RestoreToken { trackers: vec![], ..token });
+            finish_tracker_edits(&state).await;
+            assert_eq!(trackers_of(&state, id), vec![NEW_KEY]);
+            assert!(state.tracker_edits.lock().tokens().is_empty());
+        });
+    }
+
+    /// An HTTP tracker on this machine that answers every request with a
+    /// bencoded `body`, and counts the requests by the start of their path.
+    async fn counting_tracker(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/announce", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let length = socket.read(&mut request).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..length]).into_owned();
+                let path = text.split(['?', ' ']).nth(1).unwrap_or_default().to_string();
+                seen.lock().push(path);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, asked)
+    }
+
+    const COUNTS: &str = "d5:filesd3:anyd8:completei12e10:incompletei3eeee";
+    const REFUSAL: &str = "d14:failure reason20:Unregistered torrente";
+
+    /// Opening the Trackers tab asks for counts once, and what it learns
+    /// stays with the torrent through a restart and a tracker change.
+    #[test]
+    fn tracker_counts_are_asked_for_on_demand_and_kept() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("scrape").await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let (tracker, asked) = counting_tracker(COUNTS).await;
+            let id = add_tracked(&state, "scraped", &[&tracker, "wss://ws.example/announce"], false).await;
+            let quick = Duration::from_secs(2);
+
+            let listed = scrape_trackers_inner(&state, id, false, quick).await.unwrap();
+            let of = |listed: &[TrackerStatus], url: &str| {
+                listed.iter().find(|s| s.url == url).cloned().unwrap()
+            };
+            let counted = of(&listed, &tracker);
+            assert_eq!((counted.seeders, counted.leechers), (Some(12), Some(3)));
+            // Paused, it has announced to nothing.
+            assert_eq!((counted.status, counted.at), ("waiting", None));
+            assert_eq!(of(&listed, "wss://ws.example/announce").status, "unused");
+            assert_eq!(*asked.lock(), ["/scrape"]);
+
+            // Asked a moment ago, so not again until it is asked for by hand.
+            scrape_trackers_inner(&state, id, false, quick).await.unwrap();
+            assert_eq!(asked.lock().len(), 1);
+            scrape_trackers_inner(&state, id, true, quick).await.unwrap();
+            assert_eq!(*asked.lock(), ["/scrape", "/scrape"]);
+
+            let build = |settings: Settings| resuming_engine(root.clone(), settings);
+            restart_engine_with(app.handle(), &state, build).await.unwrap();
+            let handle = state.session().get(id.into()).unwrap();
+            assert_eq!(of(&engine::tracker_statuses(&handle), &tracker).seeders, Some(12));
+
+            let extra = "udp://127.0.0.1:1/announce";
+            let applied = apply_trackers_inner(&state, id, vec![extra.into()], false).await.unwrap();
+            let handle = state.session().get(applied.id.into()).unwrap();
+            let listed = engine::tracker_statuses(&handle);
+            assert_eq!(of(&listed, &tracker).seeders, Some(12));
+            assert_eq!(of(&listed, extra).seeders, None);
+
+            // A tracker it no longer has is forgotten, and so is a torrent that is removed.
+            let hash = handle.info_hash().as_string();
+            apply_trackers_inner(&state, applied.id, vec![extra.into()], true).await.unwrap();
+            assert!(!announces::known(&hash).contains_key(&tracker));
+            announces::note_scrape(&hash, extra, Some((1, 0)));
+            forget_inner(&state, applied.id).await.unwrap();
+            assert!(announces::known(&hash).is_empty());
+            assert_eq!(asked.lock().len(), 2, "only scrapes were sent, never an announce");
+        });
+    }
+
+    /// Waits for a torrent's row to say what `wanted` asks of it.
+    async fn row_when(
+        state: &AppState,
+        info_hash: &str,
+        wanted: impl Fn(&TorrentRow) -> bool,
+    ) -> TorrentRow {
+        for _ in 0..400 {
+            let row = rows_with_totals(state).into_iter().find(|r| r.info_hash == info_hash);
+            if let Some(row) = row.filter(|row| wanted(row)) {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the row never came to say that");
+    }
+
+    /// A tracker's refusal shows on the row of a running torrent, stays
+    /// through a restart of the engine, and goes when the torrent is paused,
+    /// has its tracker changed for one that works, or is removed.
+    #[test]
+    fn a_tracker_problem_follows_the_torrent() {
+        tauri::async_runtime::block_on(async {
+            announces::listen();
+            let (app, root) = resuming_app("problem").await;
+            let state = app.state::<AppState>();
+            let (refusing, _) = counting_tracker(REFUSAL).await;
+            let (working, announced) = counting_tracker("d8:intervali1800e5:peers0:e").await;
+            let id = add_tracked(&state, "troubled", &[&refusing], true).await;
+            let healthy = add_tracked(&state, "healthy", &[&working], false).await;
+            let hash = |id: usize| state.session().get(id.into()).unwrap().info_hash().as_string();
+            let (troubled, fine) = (hash(id), hash(healthy));
+
+            let row = row_when(&state, &troubled, |row| row.tracker_problem.is_some()).await;
+            let problem = row.tracker_problem.unwrap();
+            assert_eq!(problem.kind, announces::ProblemKind::Unregistered);
+            assert_eq!(problem.message, "Unregistered torrent");
+            assert_eq!(problem.tracker.as_deref(), Some("127.0.0.1"));
+            row_when(&state, &fine, |_| !announced.lock().is_empty()).await;
+            assert_eq!(row_when(&state, &fine, |_| true).await.tracker_problem, None);
+
+            let build = |settings: Settings| resuming_engine(root.clone(), settings);
+            restart_engine_with(app.handle(), &state, build).await.unwrap();
+            row_when(&state, &troubled, |row| row.tracker_problem.is_some()).await;
+
+            // Paused, it announces to nothing, so there is nothing wrong to show.
+            torrent_action(app.state(), id, "pause".into()).await.unwrap();
+            row_when(&state, &troubled, |row| row.stopped && row.tracker_problem.is_none()).await;
+            let handle = state.session().get(id.into()).unwrap();
+            assert_eq!(engine::tracker_statuses(&handle)[0].status, "rejected");
+            torrent_action(app.state(), id, "start".into()).await.unwrap();
+            row_when(&state, &troubled, |row| row.tracker_problem.is_some()).await;
+
+            // Its tracker is changed for one that answers, and it keeps its id.
+            let edit = replacing(&refusing, &working);
+            let result = edit_trackers_inner(app.handle(), &state, edit).await.unwrap();
+            assert_eq!(result.changed, 1);
+            let row = row_when(&state, &troubled, |row| {
+                row.tracker_problem.is_none() && announced.lock().len() >= 2
+            })
+            .await;
+            assert_eq!(row.id, id);
+            assert!(!announces::known(&troubled).contains_key(&refusing));
+
+            torrent_action(app.state(), id, "delete".into()).await.unwrap();
+            assert!(announces::known(&troubled).is_empty());
+        });
+    }
+
+    /// A torrent whose tracker has yet to answer has no problem, and neither
+    /// has one with a tracker that works among ones that do not.
+    #[test]
+    fn a_torrent_is_not_in_trouble_while_a_tracker_may_still_answer() {
+        tauri::async_runtime::block_on(async {
+            announces::listen();
+            let app = test_app("problem-mixed", false).await;
+            let state = app.state::<AppState>();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let gone = format!("http://{}/announce", listener.local_addr().unwrap());
+            drop(listener);
+            // Accepts the connection and then says nothing.
+            let mute = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let quiet = format!("http://{}/announce", mute.local_addr().unwrap());
+            let (working, _) = counting_tracker("d8:intervali1800e5:peers0:e").await;
+
+            let waiting = add_tracked(&state, "waiting", &[&gone, &quiet], false).await;
+            let mixed = add_tracked(&state, "mixed", &[&gone, &working], false).await;
+            let dead = add_tracked(&state, "dead", &[&gone], false).await;
+            let hash = |id: usize| state.session().get(id.into()).unwrap().info_hash().as_string();
+
+            let row = row_when(&state, &hash(dead), |row| row.tracker_problem.is_some()).await;
+            let problem = row.tracker_problem.unwrap();
+            assert_eq!(problem.kind, announces::ProblemKind::Unreachable);
+            assert_eq!(problem.message, "refused the connection");
+
+            let silent = |id: usize| {
+                let known = announces::known(&hash(id));
+                known.get(&gone).is_some_and(|k| k.announce.is_some())
+            };
+            let answered = |id: usize| {
+                let known = announces::known(&hash(id));
+                known.get(&working).is_some_and(|k| k.announce.is_some())
+            };
+            let row = row_when(&state, &hash(mixed), |_| silent(mixed) && answered(mixed)).await;
+            assert_eq!(row.tracker_problem, None);
+            let row = row_when(&state, &hash(waiting), |_| silent(waiting)).await;
+            assert_eq!(row.tracker_problem, None);
+        });
+    }
+
+    /// What an edit reports is read by `TrackerEditPreview` and
+    /// `TrackerEditResult` in `src/lib/types.ts`.
+    #[test]
+    fn a_tracker_edit_reports_in_the_agreed_shape() {
+        let note = || EditNote { name: "a".into(), reason: "b".into() };
+        let preview = TrackerEditPreview {
+            torrents: 2,
+            trackers: 3,
+            private: 1,
+            bare: 0,
+            examples: vec![EditExample { name: "a".into(), before: "x".into(), after: None }],
+            skipped: vec![note()],
+        };
+        assert_eq!(
+            serde_json::to_value(preview).unwrap(),
+            serde_json::json!({
+                "torrents": 2,
+                "trackers": 3,
+                "private": 1,
+                "bare": 0,
+                "examples": [{ "name": "a", "before": "x", "after": null }],
+                "skipped": [{ "name": "a", "reason": "b" }]
+            })
+        );
+        let result = TrackerEditResult { changed: 2, trackers: 3, skipped: vec![], failed: vec![note()] };
+        assert_eq!(
+            serde_json::to_value(result).unwrap(),
+            serde_json::json!({
+                "changed": 2,
+                "trackers": 3,
+                "skipped": [],
+                "failed": [{ "name": "a", "reason": "b" }]
+            })
+        );
     }
 }

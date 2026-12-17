@@ -43,7 +43,9 @@
       ? null
       : (store.labels.find((l) => l.id === store.labelFilter)?.name ?? 'No label')
   );
-  const narrowed = $derived(store.labelFilter !== null || store.trackerFilter !== null);
+  const narrowed = $derived(
+    store.labelFilter !== null || store.trackerFilter !== null || store.troubleFilter
+  );
   /** Adds still waiting for metadata belong with the downloads, and have no label yet. */
   const pending = $derived(
     !narrowed && (store.filter === 'all' || store.filter === 'downloading') ? store.pending : []
@@ -189,6 +191,18 @@
       >
         <Icon name="link" size={12} />
         <span>{store.trackerFilter}</span>
+        <Icon name="close" size={11} stroke={2} />
+      </button>
+    {/if}
+    {#if store.troubleFilter}
+      <button
+        class="narrow"
+        title="Stop showing only torrents with tracker problems"
+        aria-label="Stop showing only torrents with tracker problems"
+        onclick={() => (store.troubleFilter = false)}
+      >
+        <Icon name="alert" size={12} />
+        <span>Tracker problems</span>
         <Icon name="close" size={11} stroke={2} />
       </button>
     {/if}

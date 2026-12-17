@@ -107,6 +107,8 @@ class Store {
   private shownLabel = $state<string | null>(null);
   /** A tracker host, or null for any. */
   private shownTracker = $state<string | null>(null);
+  /** Only torrents with a tracker problem are shown. */
+  private shownTrouble = $state(false);
   private search = $state('');
   sortKey = $state<SortKey>('added');
   sortDir = $state<'asc' | 'desc'>('asc');
@@ -166,6 +168,9 @@ class Store {
     return counts;
   });
 
+  /** How many running torrents have a problem with their trackers. */
+  troubleCount = $derived(this.torrents.filter((t) => t.tracker_problem).length);
+
   /** The hosts of the trackers in the packs, which most torrents end up with. */
   private packHosts = $derived(
     new Set((this.settings?.packs ?? []).flatMap((pack) => pack.trackers.map(trackerHostKey)))
@@ -204,6 +209,7 @@ class Store {
     let list = this.torrents.filter((t) => inFilter(t, filter));
     if (label !== null) list = list.filter((t) => (this.labelOf(t)?.id ?? NO_LABEL) === label);
     if (tracker !== null) list = list.filter((t) => t.tracker_hosts.includes(tracker));
+    if (this.troubleFilter) list = list.filter((t) => t.tracker_problem);
     if (isSearch) list = list.filter((t) => t.name.toLowerCase().includes(q));
 
     const dir = this.sortDir === 'asc' ? 1 : -1;
@@ -275,11 +281,22 @@ class Store {
     this.keepSelectionIn(this.visible);
   }
 
+  get troubleFilter() {
+    return this.shownTrouble;
+  }
+
+  set troubleFilter(next: boolean) {
+    if (next === this.shownTrouble) return;
+    this.shownTrouble = next;
+    this.keepSelectionIn(this.visible);
+  }
+
   /** Back to every torrent, with any search left as it is. */
   clearFilters() {
     this.filter = 'all';
     this.labelFilter = null;
     this.trackerFilter = null;
+    this.troubleFilter = false;
   }
 
   /**

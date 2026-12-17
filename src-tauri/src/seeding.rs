@@ -197,6 +197,7 @@ mod tests {
             queued: false,
             label: None,
             tracker_hosts: Vec::new(),
+            tracker_problem: None,
             downloaded_now: 0,
         }
     }

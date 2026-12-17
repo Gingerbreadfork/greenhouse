@@ -6,6 +6,7 @@
   import { api } from '../api';
   import { store } from '../store.svelte';
   import { bytes, duration, fileKind, percent, ratio, speed } from '../format';
+  import { problemAdvice, problemText } from '../trackers';
   import type { TorrentDetail, TorrentRow } from '../types';
 
   let { torrent, tab = $bindable('overview') }: { torrent: TorrentRow; tab?: string } = $props();
@@ -191,7 +192,14 @@
         onkeydown={(e) => onTabKey(e, i)}
       >
         {t.label}
-        {#if t.key === 'trackers' && detail}<span class="badge num">{detail.trackers.length}</span>{/if}
+        {#if t.key === 'trackers' && detail}
+          <span
+            class={['badge num', { alarm: torrent.tracker_problem }]}
+            title={torrent.tracker_problem ? 'There is a tracker problem' : undefined}
+          >
+            {detail.trackers.length}
+          </span>
+        {/if}
         {#if t.key === 'peers' && peerRows.length}<span class="badge num">{peerRows.length}</span>{/if}
       </button>
     {/each}
@@ -251,6 +259,15 @@
         <p class="problem calm">
           <Icon name="history" size={14} />Queued. It {torrent.finished ? 'seeds' : 'starts'} on its
           own when a slot frees up.
+        </p>
+      {:else if torrent.tracker_problem}
+        <p class="problem">
+          <Icon name="alert" size={14} />
+          <span>
+            <span class="quoted">{problemText(torrent.tracker_problem)}</span>
+            {problemAdvice(torrent.tracker_problem)}
+            <button class="inline" onclick={() => (tab = 'trackers')}>See its trackers</button>
+          </span>
         </p>
       {/if}
 
@@ -327,6 +344,11 @@
         torrentId={torrent.id}
         isPrivate={torrent.private}
         trackers={detail?.trackers ?? []}
+        statuses={detail?.tracker_status ?? []}
+        problem={torrent.tracker_problem}
+        oncounted={(tracker_status) => {
+          if (detail) detail = { ...detail, tracker_status };
+        }}
         onapplied={(saved) => {
           // The torrent comes back under a new id, which the store follows.
           if (detail) detail = { ...detail, trackers: saved };
@@ -444,6 +466,8 @@
     background: var(--surface-hi);
     color: var(--ink-faint);
   }
+
+  .badge.alarm { background: var(--alarm-wash); color: var(--alarm); }
 
   .scroll {
     flex: 1;
@@ -668,6 +692,28 @@
     background: var(--surface-hi);
     color: var(--ink-dim);
   }
+
+  .problem > span { flex: 1; min-width: 0; color: var(--ink-dim); }
+
+  .quoted {
+    display: block;
+    font-weight: 600;
+    color: var(--alarm);
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .inline {
+    display: block;
+    margin-top: 4px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font-size: 11.5px;
+  }
+
+  .inline:hover { text-decoration: underline; }
 
   @keyframes slide {
     from { transform: translateX(16px); opacity: 0; }

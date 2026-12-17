@@ -2,21 +2,67 @@
   import Icon from './Icon.svelte';
   import { api } from '../api';
   import { store } from '../store.svelte';
-  import { parseTrackerBlob, uniqueTrackers } from '../trackers';
-  import { trackerHost, trackerScheme } from '../format';
+  import { onMount } from 'svelte';
+  import {
+    countsText,
+    parseTrackerBlob,
+    problemAdvice,
+    problemText,
+    statusText,
+    uniqueTrackers
+  } from '../trackers';
+  import { ago, trackerHost, trackerScheme } from '../format';
+  import type { TrackerProblem, TrackerStatus } from '../types';
 
   let {
     torrentId,
     isPrivate = false,
     trackers,
-    onapplied
+    statuses = [],
+    problem = null,
+    onapplied,
+    oncounted
   }: {
     torrentId: number;
     isPrivate?: boolean;
     trackers: string[];
+    /** How the last announce to each tracker went. */
+    statuses?: TrackerStatus[];
+    /** What is wrong between the torrent and its trackers, if anything. */
+    problem?: TrackerProblem | null;
     /** Called with the list just saved. */
     onapplied: (saved: string[]) => void;
+    /** Called with every tracker's status once the trackers have been asked for counts. */
+    oncounted?: (statuses: TrackerStatus[]) => void;
   } = $props();
+
+  const marks: Record<TrackerStatus['status'], string> = {
+    working: 'check',
+    rejected: 'alert',
+    silent: 'alert',
+    waiting: 'clock',
+    unused: 'minimize'
+  };
+
+  const statusOf = $derived(new Map(statuses.map((status) => [status.url, status])));
+  let counting = $state(false);
+
+  /** Asks the trackers for seeder and leecher counts. Nothing is announced. */
+  async function count(force: boolean) {
+    if (counting) return;
+    counting = true;
+    try {
+      oncounted?.(await api.scrapeTrackers(torrentId, force));
+    } catch (e) {
+      // Asked for by opening the tab, so only a check made by hand reports back.
+      if (force) store.toast('Could not ask the trackers', 'bad', String(e));
+    } finally {
+      counting = false;
+    }
+  }
+
+  // Opening the tab is what asks. Nothing is asked on a timer.
+  onMount(() => void count(false));
 
   let staged = $state<string[]>([]);
   let dropped = $state<string[]>([]);
@@ -87,12 +133,24 @@
 </script>
 
 <div class="editor">
+  {#if problem}
+    <p class="trouble" role="status">
+      <Icon name="alert" size={13} />
+      <span>
+        <strong>{problemText(problem)}</strong>
+        {problemAdvice(problem)}
+      </span>
+    </p>
+  {/if}
   {#if isPrivate}
     <p class="private">
       <Icon name="lock" size={13} />
       <span>
         A private torrent. Its tracker expects to be the only one announcing it, so packs are
         not offered here. You can still paste a tracker by hand.
+        {#if trackers.length > 1}
+          Of several trackers, the engine announces it to one and leaves the rest unused.
+        {/if}
       </span>
     </p>
   {/if}
@@ -110,6 +168,18 @@
       <Icon name="layers" size={12} />
       Paste a list
     </button>
+    {#if trackers.length > 0}
+      <button
+        class="chip"
+        disabled={counting}
+        aria-busy={counting}
+        title="Asks each tracker how many seeders and leechers it counts. Nothing is announced."
+        onclick={() => count(true)}
+      >
+        <Icon name="pulse" size={12} />
+        {counting ? 'Asking…' : 'Ask for counts'}
+      </button>
+    {/if}
   </div>
 
   {#if showPaste}
@@ -136,12 +206,26 @@
   {:else}
     <ul class="list">
       {#each draft as url (url)}
-        <li class:fresh={!trackers.includes(url)}>
+        {@const status = statusOf.get(url)}
+        <li class={[status?.status, { fresh: !trackers.includes(url) }]}>
           <span class="scheme {trackerScheme(url)}">{trackerScheme(url)}</span>
           <span class="host" title={url}>{trackerHost(url)}</span>
           <button class="drop" onclick={() => remove(url)} aria-label="Remove tracker">
             <Icon name="close" size={12} />
           </button>
+          {#if status}
+            {@const counts = countsText(status)}
+            <p class="state" title={status.status === 'unused' ? status.message : undefined}>
+              <span class="mark"><Icon name={marks[status.status]} size={12} /></span>
+              <span class="said">
+                <span class="outcome">{statusText(status)}</span>
+                {#if counts}<span class="counts num">{counts}</span>{/if}
+              </span>
+              {#if status.at !== null}
+                <span class="when num">{ago(status.at, Date.now() / 1000)}</span>
+              {/if}
+            </p>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -182,6 +266,30 @@
 
   .private span { flex: 1; }
 
+  .trouble {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 0;
+    padding: 9px 10px;
+    border-radius: var(--r-md);
+    background: var(--alarm-wash);
+    color: var(--ink-dim);
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+
+  .trouble :global(svg) { margin-top: 2px; color: var(--alarm); }
+  .trouble span { flex: 1; min-width: 0; }
+
+  .trouble strong {
+    display: block;
+    font-weight: 600;
+    color: var(--alarm);
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
   .quick {
     display: flex;
     flex-wrap: wrap;
@@ -202,7 +310,8 @@
     transition: border-color var(--fast) var(--ease), color var(--fast) var(--ease);
   }
 
-  .chip:hover { color: var(--ink); border-color: var(--accent); }
+  .chip:hover:not(:disabled) { color: var(--ink); border-color: var(--accent); }
+  .chip:disabled { opacity: 0.6; cursor: progress; }
 
   .n { color: var(--ink-faint); }
 
@@ -254,7 +363,30 @@
   }
 
   .list li:last-child { border-bottom: 0; }
+  .list li.rejected { background: var(--alarm-wash); }
   .list li.fresh { background: var(--flow-wash); }
+
+  /* Sits under the host, clear of the scheme. */
+  .state {
+    grid-column: 2 / -1;
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    margin: -3px 0 0;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--ink-faint);
+  }
+
+  .mark { flex: none; align-self: flex-start; display: grid; place-items: center; height: 16px; }
+  .working .mark { color: var(--flow); }
+  .rejected .mark, .silent .mark { color: var(--alarm); }
+
+  .said { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
+  .working .outcome { color: var(--ink-dim); }
+  .rejected .outcome { color: var(--alarm); }
+  .counts::before { content: ' · '; }
+  .when { flex: none; }
 
   .scheme {
     font-size: 9.5px;

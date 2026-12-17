@@ -39,4 +39,22 @@ describe('the torrent menu', () => {
     expect(new Set(move.mock.lastCall?.[0])).toEqual(new Set(paused.map((t) => t.id)));
     move.mockRestore();
   });
+
+  it('opens the sheet that replaces a tracker, for what is selected', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    render(App);
+    await vi.waitFor(() => expect(store.torrents.length).toBeGreaterThan(0));
+    const row = (id: number) => document.querySelector<HTMLElement>(`[data-row-id="${id}"]`)!;
+    const [first, second] = store.torrents;
+
+    store.selection = [first.id, second.id];
+    await fireEvent.contextMenu(row(first.id));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Replace a tracker in 2 torrents…' }));
+
+    const sheet = screen.getByRole('dialog', { name: 'Replace a tracker address' });
+    expect(within(sheet).getByText('In the 2 torrents selected')).toBeTruthy();
+    await fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    store.clearSelection();
+  });
 });

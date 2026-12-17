@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ago,
   bytes,
   duration,
   fileKind,
@@ -93,5 +94,14 @@ describe('names', () => {
     expect(fileKind('readme.nfo')).toBe('text');
     expect(fileKind('unknown.xyz')).toBe('file');
     expect(fileKind('noext')).toBe('file');
+  });
+
+  it('says how long ago something was, coarsely', () => {
+    expect(ago(1000, 1030)).toBe('just now');
+    expect(ago(1000, 1000 + 5 * 60)).toBe('5 min ago');
+    expect(ago(1000, 1000 + 3 * 3600 + 20)).toBe('3 h ago');
+    expect(ago(1000, 1000 + 50 * 3600)).toBe('2 d ago');
+    // A clock that is a little behind does not make it the future.
+    expect(ago(1000, 990)).toBe('just now');
   });
 });

@@ -59,12 +59,47 @@ Pasted lists can be separated by newlines, commas or spaces. Comments and
 anything that is not an `http`, `https`, `udp`, `ws` or `wss` URL are dropped,
 and duplicates are removed case-insensitively.
 
+**See what each tracker says.** The *Trackers* tab lists every tracker of a
+torrent with how its last announce went: working, turned down in the tracker's
+own words, no answer and why, or not tried yet, and when. Opening the tab also
+asks each tracker how many seeders and leechers it counts. That is a scrape,
+which registers nothing with the tracker. It is sent only when you open the
+tab or ask again, over the network interface your torrents use, and a tracker
+that keeps no counts simply shows none.
+
+**Find the torrents in trouble.** A torrent none of whose trackers work, because
+they turned it down or did not answer, carries a small mark in the list with
+what the tracker said, and *Tracker problems* in the sidebar gathers them with a
+count.
+It is there only while there are some, and it combines with the other filters.
+"Unregistered torrent" and its many spellings are read as the tracker no
+longer knowing the torrent; anything else is shown word for word. A torrent
+with one working tracker is not a problem, whatever the others say, and neither
+is one that is paused or has yet to announce. All of it comes from the announces the engine
+makes anyway. Greenhouse never sends one of its own to find out, so looking
+cannot upset a private tracker.
+
+**Replace a tracker everywhere.** When a passkey changes or a tracker moves,
+*Replace a tracker…* rewrites its address in every torrent that has it, or in
+the ones you selected: type the text to find and what to put in its place. It
+can also take a tracker off every torrent that has it, whole. Before anything
+changes you see how many torrents and trackers are affected, how many of the
+torrents are private, and addresses before and after. Torrents are changed one
+after another, each put back in place without its files being checked again.
+One that cannot be changed keeps the trackers it had, and one caught out of
+the list by quitting is put back at the next launch. An edit that would leave
+something that is not a tracker address is refused for that torrent and said
+so.
+
 **Private torrents are left alone.** A torrent whose metainfo carries the
 private flag is only ever announced to the trackers it came with. Packs are
 not attached when it is added, *Apply to existing torrents* skips it and says
 so, and the add sheet and the *Trackers* tab both point it out. A magnet link
 cannot say whether it is private until its metadata arrives, so packs are
-decided then.
+decided then. Replacing a tracker is an edit you make yourself, so it reaches
+private torrents too, after telling you how many, and it never leaves one
+without a tracker. When a private torrent lists several trackers the engine
+announces it to one of them, and the *Trackers* tab shows which.
 
 ---
 
@@ -181,8 +216,8 @@ mpv, VLC or the player you name, before the download is done. The part being
 watched is fetched first, so you can start a film seconds after adding it.
 
 **Activity.** A dated record of what was added, finished, moved, stopped
-seeding or failed, and what asked for it: you, a feed, the watch folder or a
-magnet that waited for peers.
+seeding, had its trackers rewritten or failed, and what asked for it: you, a
+feed, the watch folder or a magnet that waited for peers.
 
 **Watching.** A per-torrent inspector with progress, peers, per-file progress
 and trackers. Its piece map shows what has arrived, what is still to come and
@@ -364,6 +399,9 @@ src-tauri/src/
   settings.rs            settings and tracker packs, stored as JSON
   torrentsrc.rs          magnet parsing and tracker-list handling
   trackercheck.rs        asking a pack's trackers whether they answer
+  announces.rs           how the engine's own announces went, read from its log
+  scrape.rs              asking a tracker for seeder and leecher counts
+  trackeredit.rs         rewriting or removing a tracker across torrents
   feeds.rs, watch.rs     feeds and the watch folder
   stream.rs              the local server players stream unfinished files from
   seeding.rs             seeding limits and upload totals

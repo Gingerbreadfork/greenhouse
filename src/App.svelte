@@ -16,6 +16,7 @@
   import Activity from './lib/components/Activity.svelte';
   import Feeds from './lib/components/Feeds.svelte';
   import BulkTrackers from './lib/components/BulkTrackers.svelte';
+  import ReplaceTrackers from './lib/components/ReplaceTrackers.svelte';
   import RemoveDialog from './lib/components/RemoveDialog.svelte';
   import Shortcuts from './lib/components/Shortcuts.svelte';
   import ContextMenu, { type MenuItem } from './lib/components/ContextMenu.svelte';
@@ -30,6 +31,7 @@
   let staging = $state(false);
   let removing = $state<{ torrents: TorrentRow[]; withFiles: boolean } | null>(null);
   let bulkTrackers = $state<TorrentRow[] | null>(null);
+  let replacing = $state<TorrentRow[] | null>(null);
   let shortcuts = $state(false);
   let dropping = $state(false);
   let inspectorTab = $state('overview');
@@ -373,6 +375,8 @@
 
     // One still waiting for its details has no files yet.
     const movable = chosen.filter(canMove);
+    // One whose files are moving is out of the engine until they have.
+    const editable = chosen.filter((t) => t.tracker_count > 0 && t.state !== 'moving');
 
     const carried = (id: string | null) =>
       chosen.every((t) => (store.labelOf(t)?.id ?? null) === id);
@@ -400,6 +404,12 @@
           label: subject ? `Add trackers to ${subject}…` : 'Add trackers…',
           icon: 'link',
           run: () => (many ? (bulkTrackers = chosen) : openTrackers(first.id))
+        },
+        {
+          label: subject ? `Replace a tracker in ${subject}…` : 'Replace a tracker…',
+          icon: 'swap',
+          disabled: editable.length === 0,
+          run: () => (replacing = editable)
         },
         { label: subject ? `Label ${subject}` : 'Label', icon: 'tag', items: labels },
         {
@@ -467,7 +477,11 @@
   });
 
   const modalOpen = $derived(
-    staged !== null || removing !== null || bulkTrackers !== null || shortcuts
+    staged !== null ||
+      removing !== null ||
+      bulkTrackers !== null ||
+      replacing !== null ||
+      shortcuts
   );
 
   function onKey(event: KeyboardEvent) {
@@ -561,6 +575,16 @@
     torrents={bulkTrackers}
     onclose={() => {
       bulkTrackers = null;
+      store.refresh();
+    }}
+  />
+{/if}
+
+{#if replacing}
+  <ReplaceTrackers
+    torrents={replacing}
+    onclose={() => {
+      replacing = null;
       store.refresh();
     }}
   />

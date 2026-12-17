@@ -12,9 +12,9 @@ use crate::torrentsrc;
 /// How long one tracker gets to answer.
 pub const BUDGET: Duration = Duration::from_secs(4);
 /// Probes in flight at once.
-const PARALLEL: usize = 32;
+pub(crate) const PARALLEL: usize = 32;
 /// The most of an HTTP reply that is read.
-const BODY_LIMIT: usize = 64 * 1024;
+pub(crate) const BODY_LIMIT: usize = 64 * 1024;
 /// What every UDP tracker conversation opens with. BEP 15.
 const CONNECT_MAGIC: u64 = 0x0417_2710_1980;
 
@@ -145,7 +145,7 @@ async fn probe_udp(url: &str, device: Option<&str>, budget: Duration) -> Result<
 }
 
 /// One address for the host, IPv4 when it has one.
-async fn resolve(host: &str, port: u16, deadline: Instant) -> Result<SocketAddr, String> {
+pub(crate) async fn resolve(host: &str, port: u16, deadline: Instant) -> Result<SocketAddr, String> {
     let lookup = tokio::net::lookup_host(format!("{host}:{port}"));
     let found: Vec<SocketAddr> = tokio::time::timeout_at(deadline, lookup)
         .await
@@ -158,7 +158,7 @@ async fn resolve(host: &str, port: u16, deadline: Instant) -> Result<SocketAddr,
 
 /// Ties the socket to the interface torrent traffic is tied to.
 #[cfg(target_os = "linux")]
-fn bind_to(socket: &UdpSocket, device: Option<&str>) -> Result<(), String> {
+pub(crate) fn bind_to(socket: &UdpSocket, device: Option<&str>) -> Result<(), String> {
     let Some(name) = device else {
         return Ok(());
     };
@@ -169,11 +169,11 @@ fn bind_to(socket: &UdpSocket, device: Option<&str>) -> Result<(), String> {
 
 /// Only Linux can tie a socket to a device, and only there is one ever set.
 #[cfg(not(target_os = "linux"))]
-fn bind_to(_socket: &UdpSocket, _device: Option<&str>) -> Result<(), String> {
+pub(crate) fn bind_to(_socket: &UdpSocket, _device: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn socket_reason(error: &std::io::Error) -> String {
+pub(crate) fn socket_reason(error: &std::io::Error) -> String {
     use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
     match error.kind() {
         ConnectionRefused | ConnectionReset => "refused the connection".into(),
@@ -181,7 +181,7 @@ fn socket_reason(error: &std::io::Error) -> String {
     }
 }
 
-fn connect_request(transaction: u32) -> [u8; 16] {
+pub(crate) fn connect_request(transaction: u32) -> [u8; 16] {
     let mut packet = [0u8; 16];
     packet[..8].copy_from_slice(&CONNECT_MAGIC.to_be_bytes());
     // Bytes 8 to 12 stay zero, the action that asks to connect.
@@ -204,7 +204,7 @@ fn read_reply(packet: &[u8]) -> Option<(u32, Result<(), String>)> {
     }
 }
 
-fn transaction_id() -> u32 {
+pub(crate) fn transaction_id() -> u32 {
     let random = random_id();
     u32::from_be_bytes([random[0], random[1], random[2], random[3]])
 }
@@ -259,7 +259,7 @@ fn announce_url(tracker: &str) -> String {
 }
 
 /// Raw bytes as they go in a query string.
-fn escaped(bytes: &[u8]) -> String {
+pub(crate) fn escaped(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("%{byte:02X}")).collect()
 }
 
@@ -269,7 +269,7 @@ fn is_tracker_reply(body: &[u8]) -> bool {
     torrentsrc::top_level_entries(body.trim_ascii()).is_some()
 }
 
-fn request_reason(error: &reqwest::Error) -> String {
+pub(crate) fn request_reason(error: &reqwest::Error) -> String {
     if error.is_timeout() {
         return "no reply".into();
     }
@@ -291,7 +291,7 @@ fn request_reason(error: &reqwest::Error) -> String {
 }
 
 /// A plain reason picked out of everything a failed request said.
-fn connect_reason(said: &str) -> &'static str {
+pub(crate) fn connect_reason(said: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
     if has(&["dns", "lookup"]) {
         "host not found"

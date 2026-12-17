@@ -237,6 +237,11 @@ impl Paths {
         self.data_dir.join("moving.json")
     }
 
+    /// Tracker changes that have taken their torrent out of the session.
+    pub fn tracker_edits_file(&self) -> PathBuf {
+        self.data_dir.join("tracker-edits.json")
+    }
+
     /// What the engine had verified of torrents that are out of the session
     /// for a moment, by info hash.
     pub fn resume_dir(&self) -> PathBuf {

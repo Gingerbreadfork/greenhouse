@@ -563,6 +563,7 @@ impl Supervisor {
                 output_folder: destination.clone(),
                 download_speed: 0,
                 upload_speed: 0,
+                tracker_problem: None,
                 ..row.clone()
             };
             let started = state.moving.lock().insert(row.info_hash.clone(), shown.clone());
@@ -699,6 +700,7 @@ async fn relocate_one<R: Runtime>(app: &AppHandle<R>, info_hash: &str, base: &Pa
     let Ok(Planned::Now(row, plan)) = commands::plan_move(&state, info_hash, base) else {
         return;
     };
+    let row = *row;
     let (from, to) = (plan.from.clone(), plan.to.clone());
     let files: Vec<String> = plan
         .files
@@ -989,6 +991,7 @@ mod tests {
             queued: false,
             label: None,
             tracker_hosts: Vec::new(),
+            tracker_problem: None,
             downloaded_now: 0,
         }
     }

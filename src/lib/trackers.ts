@@ -1,4 +1,10 @@
-import type { BulkApplyResult, TrackerHealth } from './types';
+import type {
+  BulkApplyResult,
+  TrackerEditResult,
+  TrackerHealth,
+  TrackerProblem,
+  TrackerStatus
+} from './types';
 
 const SCHEMES = ['http://', 'https://', 'udp://', 'ws://', 'wss://'];
 
@@ -88,4 +94,85 @@ export function uniqueTrackers(...lists: string[][]): string[] {
     }
   }
   return out;
+}
+
+/** A tracker problem in a few words, as a row carries it. */
+export function problemLabel(problem: TrackerProblem): string {
+  if (problem.kind === 'unregistered') return 'not registered';
+  if (problem.kind === 'rejected') return 'tracker refused';
+  return problem.tracker ? 'tracker not answering' : 'no tracker answering';
+}
+
+/** A tracker problem in full, with the tracker's message as it gave it. */
+export function problemText(problem: TrackerProblem): string {
+  if (problem.kind === 'unreachable') {
+    return problem.tracker
+      ? `${problem.tracker} does not answer: ${problem.message}`
+      : sentence(problem.message);
+  }
+  return `${problem.tracker ?? 'Its tracker'} says: ${problem.message}`;
+}
+
+/** What a tracker problem usually means, for someone deciding what to do. */
+export function problemAdvice(problem: TrackerProblem): string {
+  if (problem.kind === 'unregistered') {
+    return 'The tracker does not know this torrent. It may have been removed there, or the address may carry an old passkey.';
+  }
+  if (problem.kind === 'rejected') {
+    return 'The tracker turned the announce down. Until it accepts one, it sends no peers.';
+  }
+  return 'When this shows on many torrents at once, look at the connection before the trackers.';
+}
+
+/** How a tracker's last announce went, in a few words. A refusal is quoted as given. */
+export function statusText(status: TrackerStatus): string {
+  switch (status.status) {
+    case 'working':
+      return 'Working';
+    case 'rejected':
+      if (status.unregistered) return `Not registered here: ${status.message}`;
+      return status.message ?? 'Turned down';
+    case 'silent':
+      return sentence(status.message ?? 'no reply');
+    case 'unused':
+      return 'Not used';
+    default:
+      return 'Not tried yet';
+  }
+}
+
+/** The seeders and leechers a tracker counted, when it gave any. */
+export function countsText(status: TrackerStatus): string | null {
+  if (status.seeders === null || status.leechers === null) return null;
+  const seeders = status.seeders === 1 ? '1 seeder' : `${status.seeders} seeders`;
+  const leechers = status.leechers === 1 ? '1 leecher' : `${status.leechers} leechers`;
+  return `${seeders} · ${leechers}`;
+}
+
+/** What to tell someone after rewriting or removing a tracker across torrents. */
+export function editSummary(
+  result: TrackerEditResult,
+  removed: boolean
+): { text: string; tone: 'good' | 'bad' | 'info'; detail?: string } {
+  const torrents = (n: number) => (n === 1 ? '1 torrent' : `${n} torrents`);
+  const notes: string[] = [];
+  if (result.skipped.length > 0) {
+    const first = result.skipped[0];
+    notes.push(`${torrents(result.skipped.length)} left alone: ${first.name}, ${first.reason}`);
+  }
+  if (result.failed.length > 0) {
+    const first = result.failed[0];
+    const kept = result.failed.length === 1 ? 'keeps its trackers' : 'keep their trackers';
+    notes.push(`${torrents(result.failed.length)} ${kept}: ${first.name}, ${first.reason}`);
+  }
+  const done = removed ? 'Tracker removed from' : 'Tracker address changed in';
+  return {
+    text: result.changed > 0 ? `${done} ${torrents(result.changed)}` : 'No trackers were changed',
+    tone: result.failed.length > 0 ? 'bad' : result.changed > 0 ? 'good' : 'info',
+    detail: notes.length > 0 ? notes.join(' · ') : undefined
+  };
+}
+
+function sentence(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }

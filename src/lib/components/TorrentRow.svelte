@@ -2,6 +2,7 @@
   import Icon from './Icon.svelte';
   import type { TorrentRow } from '../types';
   import { bytes, duration, percent, ratio, speed } from '../format';
+  import { problemLabel, problemText } from '../trackers';
 
   let {
     torrent,
@@ -87,6 +88,8 @@
     return '';
   });
 
+  const trouble = $derived(torrent.tracker_problem);
+
   const tab = $derived(isCursor ? 0 : -1);
 </script>
 
@@ -115,6 +118,12 @@
       <p class="meta">
         <span class="word">{mark.word}</span>
         {#if label}<span class="tag" title="Label: {label}">{label}</span>{/if}
+        {#if trouble}
+          <span class="trouble" title={problemText(trouble)}>
+            <Icon name="alert" size={11} />
+            <span class="sr">Tracker problem: </span>{problemLabel(trouble)}
+          </span>
+        {/if}
         <span class="dim">{detail}</span>
         {#if torrent.private}
           <span class="dim">· private</span>
@@ -344,6 +353,24 @@
     color: var(--ink-dim);
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .trouble {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    align-self: center;
+    color: var(--alarm);
+  }
+
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .dim {

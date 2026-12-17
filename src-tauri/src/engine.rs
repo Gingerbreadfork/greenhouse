@@ -8,6 +8,7 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::announces::{self, TrackerProblem, TrackerStatus};
 use crate::settings::{Paths, Settings};
 
 /// Which transports the session speaks.
@@ -308,6 +309,9 @@ pub struct TorrentRow {
     /// The hosts its trackers are on, sorted, each once.
     #[serde(default)]
     pub tracker_hosts: Vec<String>,
+    /// What is wrong between it and its trackers, while it is running.
+    #[serde(default)]
+    pub tracker_problem: Option<TrackerProblem>,
     /// Bytes downloaded and verified since it last started.
     #[serde(skip)]
     pub downloaded_now: u64,
@@ -357,8 +361,29 @@ fn tracker_hosts(trackers: &std::collections::HashSet<url::Url>) -> Vec<String> 
     hosts
 }
 
+/// Every tracker of a torrent with how its last announce went, in order.
+pub fn tracker_statuses(handle: &librqbit::ManagedTorrent) -> Vec<TrackerStatus> {
+    let mut trackers: Vec<String> =
+        handle.shared().trackers.iter().map(|tracker| tracker.to_string()).collect();
+    trackers.sort();
+    let hash = handle.info_hash().as_string();
+    let (announcing, known) = {
+        let heard = announces::heard();
+        (heard.announcing(&hash), heard.known(&hash))
+    };
+    announces::statuses(&trackers, &announcing, is_private(handle), &known)
+}
+
+/// Whether a torrent is in a state to announce. One that is stopped or still
+/// waiting for its details announces nothing, so it has no tracker problem.
+fn announces_now(handle: &librqbit::ManagedTorrent, stats: &TorrentStats) -> bool {
+    matches!(stats.state, TorrentStatsState::Live)
+        && stats.error.is_none()
+        && handle.metadata.load().is_some()
+}
+
 pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
-    session.with_torrents(|torrents| {
+    let (mut rows, announcing): (Vec<TorrentRow>, Vec<bool>) = session.with_torrents(|torrents| {
         torrents
             .map(|(id, handle)| {
                 let stats = handle.stats();
@@ -384,8 +409,9 @@ pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
                     stats.uploaded_bytes as f64 / stats.progress_bytes as f64
                 };
                 let has_metadata = handle.metadata.load().is_some();
+                let announcing = announces_now(handle, &stats);
 
-                TorrentRow {
+                let row = TorrentRow {
                     id,
                     info_hash: handle.info_hash().as_string(),
                     name: handle
@@ -419,13 +445,25 @@ pub fn collect_rows(session: &Arc<Session>) -> Vec<TorrentRow> {
                     queued: false,
                     label: None,
                     tracker_hosts: tracker_hosts(&handle.shared().trackers),
+                    tracker_problem: None,
                     downloaded_now: live
                         .map(|l| l.snapshot.downloaded_and_checked_bytes)
                         .unwrap_or_default(),
-                }
+                };
+                (row, announcing)
             })
-            .collect()
-    })
+            .unzip()
+    });
+
+    // Looked up once the engine's own locks are let go. An announce loop
+    // that ends inside one of them reports here, and would wait on this.
+    let heard = announces::heard();
+    for (row, announcing) in rows.iter_mut().zip(announcing) {
+        if announcing {
+            row.tracker_problem = heard.problem(&row.info_hash);
+        }
+    }
+    rows
 }
 
 #[derive(Serialize, Clone)]
@@ -497,6 +535,8 @@ pub struct TorrentDetail {
     pub piece_size: u64,
     pub files: Vec<TorrentFileEntry>,
     pub trackers: Vec<String>,
+    /// The same trackers with how the last announce to each went.
+    pub tracker_status: Vec<TrackerStatus>,
     pub peers: serde_json::Value,
     pub added_source: Option<String>,
 }
@@ -557,6 +597,7 @@ pub fn torrent_detail(api: &Api, paths: &Paths, id: usize) -> Result<TorrentDeta
         piece_size,
         files,
         trackers,
+        tracker_status: tracker_statuses(&handle),
         peers,
         added_source,
     })

@@ -80,4 +80,26 @@ describe('TorrentRow', () => {
     expect(container.textContent).toContain('Moving files');
     expect(container.textContent).toContain('to /films');
   });
+
+  it('marks a torrent a tracker has turned down, with what the tracker said', () => {
+    const plain = show(first('seeding'));
+    expect(plain.container.querySelector('.trouble')).toBeNull();
+    plain.unmount();
+
+    const troubled = torrents.find((t) => t.tracker_problem?.kind === 'unregistered')!;
+    const { container } = show(troubled);
+    expect(container.querySelector('.trouble')?.textContent).toContain('not registered');
+    expect(
+      screen.queryByTitle('tracker.fernhouse.example says: Unregistered torrent')
+    ).not.toBeNull();
+    // It is still seeding, and says so first.
+    expect(container.querySelector('.word')?.textContent).toBe('Seeding');
+  });
+
+  it('marks a torrent none of whose trackers answer', () => {
+    const stranded = torrents.find((t) => t.tracker_problem?.kind === 'unreachable')!;
+    const { container } = show(stranded);
+    expect(container.querySelector('.trouble')?.textContent).toContain('no tracker answering');
+    expect(screen.queryByTitle('None of its 3 trackers answered')).not.toBeNull();
+  });
 });

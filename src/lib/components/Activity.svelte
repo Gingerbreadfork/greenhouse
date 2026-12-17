@@ -8,6 +8,7 @@
     finished: { icon: 'check', word: 'Finished' },
     stopped: { icon: 'pause', word: 'Stopped seeding' },
     moved: { icon: 'folder', word: 'Moved' },
+    trackers: { icon: 'link', word: 'Trackers changed' },
     failed: { icon: 'alert', word: 'Failed' },
     waiting: { icon: 'disk', word: 'Waiting for disk space' },
     resumed: { icon: 'disk', word: 'Has room again' }
