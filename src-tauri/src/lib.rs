@@ -8,6 +8,8 @@ mod feeds;
 mod flatpak;
 mod graphics;
 mod labels;
+mod relocate;
+mod resume;
 mod seeding;
 mod supervisor;
 mod settings;
@@ -131,6 +133,7 @@ pub fn run() {
                 pending_moves: Mutex::new(pending_moves),
                 moving: Mutex::new(HashMap::new()),
                 unfinished_moves: Mutex::new(unfinished_moves),
+                move_gate: tokio::sync::Mutex::new(()),
                 activity: Mutex::new(activity),
                 stream,
                 startup_warnings,
@@ -143,6 +146,7 @@ pub fn run() {
                 background::show(app.handle(), None);
             }
             commands::restore_queue(app.handle());
+            resume::clear_leftovers(&app.state::<AppState>());
             supervisor::resume_moves(app.handle());
             spawn_ticker(app.handle().clone());
             refresh_stale_blocklist(app.handle().clone());
@@ -193,6 +197,8 @@ pub fn run() {
             commands::save_torrent_files,
             commands::forget_torrent,
             commands::restore_torrent,
+            commands::move_torrents,
+            commands::torrents_elsewhere,
         ])
         .build(tauri::generate_context!())
         .expect("error while starting Greenhouse")

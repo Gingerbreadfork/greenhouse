@@ -282,7 +282,11 @@ class Store {
     this.trackerFilter = null;
   }
 
-  /** Gives torrents a label, or with null takes theirs away. False when it could not. */
+  /**
+   * Gives torrents a label, or with null takes theirs away. False when it
+   * could not. Files are left where they are, with an offer to move the ones
+   * that are not in the label's folder.
+   */
   async setLabel(torrents: TorrentRow[], labelId: string | null): Promise<boolean> {
     const changing = torrents.filter((t) => (this.labelOf(t)?.id ?? null) !== labelId);
     if (changing.length === 0) return true;
@@ -295,12 +299,19 @@ class Store {
       );
       await this.refresh();
       if (label) {
-        const many = changing.length > 1;
-        this.toast(
-          `${subject} labelled ${label.name}`,
-          'good',
-          label.download_dir ? `${many ? 'Their' : 'Its'} files stay where they are.` : undefined
-        );
+        const folder = label.download_dir;
+        const elsewhere = folder ? await this.elsewhere(changing, folder) : [];
+        const some = `${elsewhere.length} of them ${elsewhere.length === 1 ? 'has' : 'have'}`;
+        const stayed =
+          elsewhere.length === 0
+            ? undefined
+            : changing.length === 1
+              ? 'Its files are still where they were.'
+              : elsewhere.length === changing.length
+                ? 'Their files are still where they were.'
+                : `${some} files elsewhere.`;
+        const move = { label: 'Move files there', run: () => void this.moveTo(elsewhere, folder) };
+        this.toast(`${subject} labelled ${label.name}`, 'good', stayed, stayed ? move : undefined);
       } else {
         this.toast(`Label removed from ${subject}`, 'good');
       }
@@ -308,6 +319,61 @@ class Store {
     } catch (e) {
       this.toast('Could not change the label', 'bad', String(e));
       return false;
+    }
+  }
+
+  /** The torrents among these whose files are not in a folder. None if that cannot be told. */
+  private async elsewhere(torrents: TorrentRow[], folder: string): Promise<TorrentRow[]> {
+    try {
+      const ids = new Set(
+        await api.torrentsElsewhere(
+          torrents.map((t) => t.id),
+          folder
+        )
+      );
+      return torrents.filter((t) => ids.has(t.id));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Moves the files of these torrents into a folder and says what became of
+   * them. The move itself carries on in the background, one torrent at a time.
+   */
+  async moveTo(torrents: TorrentRow[], folder: string) {
+    const movable = torrents.filter((t) => canMove(t));
+    if (movable.length === 0) return;
+    const named = (count: number) =>
+      movable.length === 1 ? movable[0].name : count === 1 ? '1 torrent' : `${count} torrents`;
+    try {
+      const { moving, later, already, refused } = await api.moveTorrents(
+        movable.map((t) => t.id),
+        folder
+      );
+      await this.refresh();
+      if (moving > 0) {
+        const follow =
+          later === 1 ? '1 more follows when it finishes' : `${later} more follow when they finish`;
+        const where = later > 0 ? `to ${folder}. ${follow}.` : `to ${folder}`;
+        this.toast(`Moving ${named(moving)}`, 'info', where);
+      } else if (later > 0) {
+        const when = later === 1 ? 'it finishes' : 'they finish';
+        this.toast(`${named(later)} will move when ${when}`, 'info', `to ${folder}`);
+      } else if (already > 0 && refused.length === 0) {
+        this.toast(`${named(already)} ${already === 1 ? 'is' : 'are'} already there`, 'info');
+      }
+      if (refused.length === 1) {
+        this.toast(`Could not move ${refused[0].name}`, 'bad', refused[0].reason);
+      } else if (refused.length > 1) {
+        this.toast(
+          `${refused.length} torrents could not be moved`,
+          'bad',
+          `${refused[0].name}: ${refused[0].reason}`
+        );
+      }
+    } catch (e) {
+      this.toast('Could not move the files', 'bad', String(e));
     }
   }
 
@@ -565,8 +631,8 @@ class Store {
   }
 
   /**
-   * The engine gives a torrent a new id when it adds it again, as after a
-   * tracker change or a finished move, so selected ids follow the info hash.
+   * The engine can give a torrent a new id when it adds it again, as after a
+   * tracker change or a move, so selected ids follow the info hash.
    */
   private followIds(before: TorrentRow[], next: TorrentRow[]) {
     const hashOf = new Map(before.map((t) => [t.id, t.info_hash]));
@@ -677,6 +743,11 @@ export function inFilter(t: TorrentRow, filter: Filter): boolean {
     default:
       return true;
   }
+}
+
+/** A torrent's files can be moved once it has its details and no move is under way. */
+export function canMove(t: TorrentRow): boolean {
+  return t.has_metadata && t.state !== 'moving';
 }
 
 /** What Space does to a selection: pause it while any of it runs, otherwise resume. */

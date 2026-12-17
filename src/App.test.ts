@@ -1,0 +1,42 @@
+import { fireEvent, render, screen, within } from '@testing-library/svelte';
+import { describe, expect, it, vi } from 'vitest';
+import App from './App.svelte';
+import { api } from './lib/api';
+import { store } from './lib/store.svelte';
+
+describe('the torrent menu', () => {
+  it('moves the files of what is selected to a folder you choose', async () => {
+    // jsdom has no canvas for the piece map in the details panel.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    render(App);
+    await vi.waitFor(() => expect(store.torrents.length).toBeGreaterThan(0));
+    const move = vi.spyOn(api, 'moveTorrents');
+    const row = (id: number) => document.querySelector<HTMLElement>(`[data-row-id="${id}"]`)!;
+    const sintel = store.torrents.find((t) => t.name.startsWith('Sintel'))!;
+    const waiting = store.torrents.find((t) => !t.has_metadata)!;
+
+    await fireEvent.contextMenu(row(sintel.id));
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Move to…' }));
+    // The folder the preview's picker hands back.
+    await vi.waitFor(() =>
+      expect(move).toHaveBeenLastCalledWith([sintel.id], '/home/you/Media/Open movies')
+    );
+    await vi.waitFor(() => expect(within(row(sintel.id)).getByText('Moving files')).toBeTruthy());
+
+    // A link that is still waiting for its details has no files to move.
+    await fireEvent.contextMenu(row(waiting.id));
+    const item = screen.getByRole<HTMLButtonElement>('menuitem', { name: 'Move to…' });
+    expect(item.disabled).toBe(true);
+    await fireEvent.keyDown(window, { key: 'Escape' });
+
+    // In a selection it is left out, and the rest are moved.
+    const paused = store.torrents.filter((t) => t.state === 'paused' && t.id !== sintel.id);
+    store.selection = [waiting.id, ...paused.map((t) => t.id)];
+    await fireEvent.contextMenu(row(waiting.id));
+    const many = `Move ${paused.length + 1} torrents to…`;
+    await fireEvent.click(screen.getByRole('menuitem', { name: many }));
+    await vi.waitFor(() => expect(move).toHaveBeenCalledTimes(2));
+    expect(new Set(move.mock.lastCall?.[0])).toEqual(new Set(paused.map((t) => t.id)));
+    move.mockRestore();
+  });
+});

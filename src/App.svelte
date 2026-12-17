@@ -23,7 +23,7 @@
   import Icon from './lib/components/Icon.svelte';
 
   import { api } from './lib/api';
-  import { store, toggleAction } from './lib/store.svelte';
+  import { canMove, store, toggleAction } from './lib/store.svelte';
   import type { RestoreToken, StagedInfo, TorrentRow } from './lib/types';
 
   let staged = $state<StagedInfo | null>(null);
@@ -324,6 +324,20 @@
     }
   }
 
+  /** Asks for a folder and moves the files of each torrent into it. */
+  async function moveFiles(torrents: TorrentRow[]) {
+    const folder = await open({
+      directory: true,
+      multiple: false,
+      title:
+        torrents.length === 1
+          ? `Choose where to move ${torrents[0].name}`
+          : `Choose where to move ${torrents.length} torrents`
+    });
+    if (typeof folder !== 'string') return;
+    await store.moveTo(torrents, folder);
+  }
+
   function openMenu(event: MouseEvent, id: number) {
     event.preventDefault();
     if (!store.isSelected(id)) store.selectOnly(id);
@@ -356,6 +370,9 @@
         run: () => (many ? bulk('start') : act(first.id, 'start'))
       });
     }
+
+    // One still waiting for its details has no files yet.
+    const movable = chosen.filter(canMove);
 
     const carried = (id: string | null) =>
       chosen.every((t) => (store.labelOf(t)?.id ?? null) === id);
@@ -402,6 +419,12 @@
           icon: 'folder',
           disabled: many,
           run: () => act(first.id, 'reveal')
+        },
+        {
+          label: subject ? `Move ${subject} to…` : 'Move to…',
+          icon: 'move',
+          disabled: movable.length === 0,
+          run: () => moveFiles(movable)
         },
         'separator',
         {

@@ -7,8 +7,10 @@ use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::activity;
-use crate::commands::{detach, restore_inner, restore_token, AppState, RestoreToken};
+use crate::commands::{self, detach, restore_token, AppState, Planned, RestoreToken};
 use crate::engine::{self, TorrentRow};
+use crate::relocate;
+use crate::resume;
 use crate::settings::{self, MoveFailed, Volume};
 
 /// How often free disk space is read.
@@ -79,7 +81,7 @@ impl Holds {
     }
 }
 
-/// A finished download that is out of the session while its files move.
+/// A torrent that is out of the session while its files move.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MoveJob {
     /// The torrent as the list shows it meanwhile.
@@ -87,6 +89,13 @@ pub struct MoveJob {
     token: RestoreToken,
     from: String,
     to: String,
+    /// The torrent's own files under `from`, when only those are to move and
+    /// not everything in the folder.
+    #[serde(default)]
+    files: Option<Vec<String>>,
+    /// `from` holds this torrent alone, so it goes once it is empty.
+    #[serde(default)]
+    own_folder: bool,
 }
 
 /// The moves under way, by info hash, kept on disk so one that was cut short
@@ -295,7 +304,7 @@ fn space_notes(changes: SpaceChanges, minimum: u64) -> Vec<SpaceNote> {
 }
 
 /// A size in the units the window uses.
-fn size(bytes: u64) -> String {
+pub(crate) fn size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -636,9 +645,21 @@ async fn move_one<R: Runtime>(app: AppHandle<R>, row: TorrentRow, from: String) 
     }
 }
 
+/// Takes a finished torrent out of the session to move everything in its
+/// folder.
+pub(crate) async fn begin_move(state: &AppState, row: TorrentRow, from: String) -> Option<MoveJob> {
+    begin(state, row, from, None, false).await
+}
+
 /// Takes a torrent out of the session for its move, noting the move on disk
 /// first so that it is not lost with the torrent if Greenhouse stops.
-pub(crate) async fn begin_move(state: &AppState, row: TorrentRow, from: String) -> Option<MoveJob> {
+async fn begin(
+    state: &AppState,
+    row: TorrentRow,
+    from: String,
+    files: Option<Vec<String>>,
+    own_folder: bool,
+) -> Option<MoveJob> {
     let id = row.id;
     let token = restore_token(state, id).await.ok()?;
     let job = MoveJob {
@@ -646,13 +667,70 @@ pub(crate) async fn begin_move(state: &AppState, row: TorrentRow, from: String) 
         row,
         token,
         from,
+        files,
+        own_folder,
     };
     state.unfinished_moves.lock().insert(job.clone());
+    resume::keep(state, id);
     if detach(state, id).await.is_err() {
         state.unfinished_moves.lock().remove(&job.row.info_hash);
+        resume::discard(&state.paths, &job.row.info_hash);
         return None;
     }
     Some(job)
+}
+
+/// Moves torrents to the folder you chose, one after another so the disk is
+/// not asked to do several at once.
+pub(crate) async fn relocate_each<R: Runtime>(
+    app: AppHandle<R>,
+    info_hashes: Vec<String>,
+    base: PathBuf,
+) {
+    for hash in info_hashes {
+        relocate_one(&app, &hash, &base).await;
+    }
+}
+
+async fn relocate_one<R: Runtime>(app: &AppHandle<R>, info_hash: &str, base: &Path) {
+    let state = app.state::<AppState>();
+    let turn = state.move_gate.lock().await;
+    // It may have gone, or been moved, while it waited its turn.
+    let Ok(Planned::Now(row, plan)) = commands::plan_move(&state, info_hash, base) else {
+        return;
+    };
+    let (from, to) = (plan.from.clone(), plan.to.clone());
+    let files: Vec<String> = plan
+        .files
+        .iter()
+        .map(|file| file.to_string_lossy().into_owned())
+        .collect();
+    let own_folder = plan.own_folder;
+    // Checked again, since the disk may have changed since it was asked for.
+    let checked = tokio::task::spawn_blocking(move || {
+        relocate::check(&plan, &mut relocate::Batch::default())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    if let Err(why) = checked {
+        let note = format!("Could not be moved to {}: {why}", to.display());
+        let body = format!("{} stayed where it was: {why}", row.name);
+        report_failed_move(app, &row.name, note, body, true);
+        return;
+    }
+
+    let (hash, name) = (row.info_hash.clone(), row.name.clone());
+    state.moving.lock().insert(hash.clone(), row.clone());
+    let from = from.to_string_lossy().into_owned();
+    match begin(&state, row, from, Some(files), own_folder).await {
+        Some(job) => carry_out(app, job, false, turn).await,
+        None => {
+            state.moving.lock().remove(&hash);
+            let note = format!("Could not be moved to {}", to.display());
+            let body = format!("{name} stayed where it was");
+            report_failed_move(app, &name, note, body, true);
+        }
+    }
 }
 
 /// Finishes the moves that were cut short when Greenhouse last stopped. Call
@@ -669,7 +747,7 @@ pub fn resume_moves<R: Runtime>(app: &AppHandle<R>) {
         .collect();
     for job in jobs {
         let hash = job.row.info_hash.clone();
-        // It never left the session, so the usual move takes it from here.
+        // It never left the session, so there is nothing to finish.
         if live.contains(&hash) {
             state.unfinished_moves.lock().remove(&hash);
             continue;
@@ -679,30 +757,59 @@ pub fn resume_moves<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Moves a detached torrent's files and puts it back in the session. A move
-/// that is `resumed` carries on with whatever an earlier try left behind.
+/// Moves a detached torrent's files once no other move is using the disk.
 async fn finish_move<R: Runtime>(app: AppHandle<R>, job: MoveJob, resumed: bool) {
     let state = app.state::<AppState>();
-    let MoveJob { row, token, from, to } = job;
-    let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+    let turn = state.move_gate.lock().await;
+    carry_out(&app, job, resumed, turn).await;
+}
 
-    // The folder goes last, so without it the earlier try moved everything.
-    let moved = if resumed && !from.exists() {
-        Ok(())
-    } else {
-        tokio::task::spawn_blocking({
+/// Moves a detached torrent's files and puts it back in the session. A move
+/// that is `resumed` carries on with whatever an earlier try left behind.
+/// `turn` is its hold on the disk, given up once the files have moved.
+async fn carry_out<R: Runtime>(
+    app: &AppHandle<R>,
+    job: MoveJob,
+    resumed: bool,
+    turn: tokio::sync::MutexGuard<'_, ()>,
+) {
+    let state = app.state::<AppState>();
+    let MoveJob { row, token, from, to, files, own_folder } = job;
+    let (from, to) = (PathBuf::from(from), PathBuf::from(to));
+    let by_hand = files.is_some();
+
+    let moved = match files {
+        // The folder goes last, so without it the earlier try moved everything.
+        None if resumed && !from.exists() => Ok(true),
+        None => {
             let (from, to) = (from.clone(), to.clone());
-            move || settings::move_contents(&from, &to)
-        })
-        .await
-        .unwrap_or_else(|e| Err(MoveFailed::Stayed(anyhow::anyhow!("{e}"))))
+            tokio::task::spawn_blocking(move || settings::move_contents(&from, &to).map(|()| true))
+                .await
+                .unwrap_or_else(|e| Err(MoveFailed::Stayed(anyhow::anyhow!("{e}"))))
+        }
+        Some(files) => {
+            let plan = relocate::Plan {
+                from: from.clone(),
+                to: to.clone(),
+                files: files.into_iter().map(PathBuf::from).collect(),
+                own_folder,
+            };
+            tokio::task::spawn_blocking(move || relocate::run(&plan, resumed))
+                .await
+                .unwrap_or_else(|e| Err(MoveFailed::Stayed(anyhow::anyhow!("{e}"))))
+        }
     };
 
+    drop(turn);
+
+    // The engine's record of the pieces is only good for files that all came
+    // across in one go. Anything less and it checks them again.
+    let verified = matches!(moved, Ok(true)) && !resumed;
     let restore = match moved {
-        Ok(()) => {
+        Ok(_) => {
             let place = to.to_string_lossy().into_owned();
             let note = format!("Moved to {place}");
-            activity::record(&app, "moved", row.name.clone(), Some(note));
+            activity::record(app, "moved", row.name.clone(), Some(note));
             RestoreToken {
                 output_folder: place,
                 ..token
@@ -711,7 +818,7 @@ async fn finish_move<R: Runtime>(app: AppHandle<R>, job: MoveJob, resumed: bool)
         Err(MoveFailed::Stayed(e)) => {
             let why = format!("Could not be moved to {}: {e}", to.display());
             let body = format!("{} stayed where it was: {e}", row.name);
-            report_failed_move(&app, &row.name, why, body);
+            report_failed_move(app, &row.name, why, body, by_hand);
             token
         }
         // Left paused so it does not download again what was moved.
@@ -721,27 +828,32 @@ async fn finish_move<R: Runtime>(app: AppHandle<R>, job: MoveJob, resumed: bool)
                 to.display(),
                 from.display()
             );
-            report_failed_move(&app, &row.name, why.clone(), format!("{}: {why}", row.name));
+            let body = format!("{}: {why}", row.name);
+            report_failed_move(app, &row.name, why, body, by_hand);
             RestoreToken {
                 paused: true,
                 ..token
             }
         }
     };
+    if !verified {
+        resume::discard(&state.paths, &row.info_hash);
+    }
 
     state.pending_moves.lock().remove(&row.info_hash);
     let mut retrying = false;
-    while let Err(e) = restore_inner(&state, restore.clone()).await {
+    while let Err(e) = commands::restore_with(&state, restore.clone(), verified).await {
         if !retrying {
             let why = format!("Could not be put back in the list, trying again: {e}");
-            activity::record(&app, "failed", row.name.clone(), Some(why));
+            activity::record(app, "failed", row.name.clone(), Some(why));
             retrying = true;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
     if retrying {
-        activity::record(&app, "moved", row.name.clone(), Some("Back in the list".into()));
+        activity::record(app, "moved", row.name.clone(), Some("Back in the list".into()));
     }
+    resume::discard(&state.paths, &row.info_hash);
     state.unfinished_moves.lock().remove(&row.info_hash);
     state.moving.lock().remove(&row.info_hash);
 }
@@ -760,14 +872,22 @@ fn prune_sources(dir: &Path, kept: &HashSet<String>) {
     }
 }
 
-fn report_failed_move<R: Runtime>(app: &AppHandle<R>, name: &str, note: String, body: String) {
+/// Records a move that failed and tells you. One made `by_hand` is a move
+/// you asked for, not the one a finished download makes on its own.
+fn report_failed_move<R: Runtime>(
+    app: &AppHandle<R>,
+    name: &str,
+    note: String,
+    body: String,
+    by_hand: bool,
+) {
     activity::record(app, "failed", name.to_string(), Some(note));
-    let _ = app
-        .notification()
-        .builder()
-        .title("Could not move a finished download")
-        .body(body)
-        .show();
+    let title = if by_hand {
+        "Could not move a torrent"
+    } else {
+        "Could not move a finished download"
+    };
+    let _ = app.notification().builder().title(title).body(body).show();
 }
 
 #[cfg(test)]
@@ -789,6 +909,33 @@ mod tests {
 
         again.retain(&HashSet::new());
         assert!(!Holds::load(file.clone()).contains("aaa"));
+        std::fs::remove_file(&file).ok();
+    }
+
+    /// A move noted before single torrents could be moved has no list of
+    /// files, which means everything in its folder.
+    #[test]
+    fn a_move_noted_by_an_earlier_version_is_still_read() {
+        let file = std::env::temp_dir().join(format!("gh-moving-{}.json", std::process::id()));
+        let job = serde_json::json!({ "aaa": {
+            "row": row("aaa", "moving", "/films/Release"),
+            "token": {
+                "info_hash": "aaa",
+                "name": "Release",
+                "output_folder": "/partial/Release (aaa)",
+                "trackers": [],
+                "only_files": null,
+                "paused": false
+            },
+            "from": "/partial/Release (aaa)",
+            "to": "/films/Release"
+        }});
+        std::fs::write(&file, serde_json::to_vec(&job).unwrap()).unwrap();
+
+        let journal = MoveJournal::load(file.clone());
+        let job = &journal.jobs["aaa"];
+        assert_eq!((&job.files, job.own_folder, job.token.id), (&None, false, None));
+        assert_eq!(job.to, "/films/Release");
         std::fs::remove_file(&file).ok();
     }
 

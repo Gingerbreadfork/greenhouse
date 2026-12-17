@@ -50,7 +50,7 @@ describe('Labels', () => {
     render(Labels);
     const linux = card('Linux ISOs');
     await fireEvent.click(linux.getByRole('button', { name: 'Edit' }));
-    expect(linux.getByText(/does not move its files/)).toBeTruthy();
+    expect(linux.getByText(/leaves its files where they are, and offers to move/)).toBeTruthy();
 
     // Never is its own choice, apart from following the general limit.
     const ratio = within(linux.getByRole('group', { name: 'Ratio limit' }));

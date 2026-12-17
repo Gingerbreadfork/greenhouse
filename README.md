@@ -100,9 +100,10 @@ are labelled like any other, since a label changes nothing about where a
 torrent is announced. A feed can also name the label for everything it adds.
 
 **Changing your mind.** Right-click one torrent or a whole selection to give it
-a label or take one away, or use the details panel. This never moves files: a
-torrent stays in the folder it was added to, whatever its new label says.
-Deleting a label clears it from its torrents and touches nothing else.
+a label or take one away, or use the details panel. Files are never moved on
+their own: a torrent stays in the folder it was added to, and when its new
+label has a folder Greenhouse offers to move the files there. Deleting a label
+clears it from its torrents and touches nothing else.
 
 ---
 
@@ -145,8 +146,9 @@ them. An `.exe` buried in a torrent is not downloaded unless you ask for it.
 ## Everything else
 
 **Managing.** Select many torrents with <kbd>Shift</kbd> and <kbd>Ctrl</kbd>
-click, then pause, resume, label, add trackers to, or remove them together. Removing
-without deleting files can be undone straight from the notification.
+click, then pause, resume, label, move, add trackers to, or remove them
+together. Removing without deleting files can be undone straight from the
+notification.
 
 **Queue.** Download a few at a time and seed a few at a time; the rest wait
 their turn and say so in the list. Torrents you paused yourself are never
@@ -159,6 +161,17 @@ kept across restarts, so the ratio you see is the real one.
 **Files.** Choose what to download before starting and change it later, with a
 filter for torrents that hold hundreds of files. Unfinished downloads can live
 in a separate folder and are moved to their real destination on completion.
+
+**Move to…** Right-click one torrent or a selection and choose a folder, and
+its files move there. Only the torrent's own files go, so one that sits in
+your downloads folder among everything else leaves the rest alone, and a
+folder is removed only if the move emptied it. Nothing is touched if a file of
+the same name is already there or the other disk is short of room; you are
+told why. Several torrents take the disk in turn. Each comes back as it was,
+paused or running, with its label, its place in the queue and its totals, and
+without every file being checked again. A download still in the incomplete
+folder is not moved now: it goes to the new folder when it finishes. A move
+cut short by quitting is finished at the next launch.
 
 **Disk space.** Downloads pause when the disk they are writing to has less
 than a gigabyte free, or the amount you set, and carry on once there is room.
@@ -228,8 +241,8 @@ app.
 | <kbd>Ctrl</kbd> <kbd>Q</kbd> | Quit |
 
 Double-click opens a torrent's folder. Right-click opens the full menu,
-including *Copy magnet link* and *Save torrent file*, which writes out the
-`.torrent` with the trackers the torrent has now. Select several and each gets
+including *Move to…*, *Copy magnet link* and *Save torrent file*, which writes
+out the `.torrent` with the trackers the torrent has now. Select several and each gets
 its own file in the folder you choose.
 
 ---
@@ -345,7 +358,9 @@ src/                     Svelte 5 interface
 src-tauri/src/
   engine.rs              librqbit session and the DTOs the interface reads
   commands.rs            the Tauri command surface
-  supervisor.rs          queue limits, the disk guard, move-on-completion, notifications
+  supervisor.rs          queue limits, the disk guard, moves, notifications
+  relocate.rs            moving one torrent's files out of a shared folder
+  resume.rs              what the engine had verified, kept across a re-add
   settings.rs            settings and tracker packs, stored as JSON
   torrentsrc.rs          magnet parsing and tracker-list handling
   trackercheck.rs        asking a pack's trackers whether they answer

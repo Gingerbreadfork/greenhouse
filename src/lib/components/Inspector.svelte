@@ -224,7 +224,7 @@
               <select
                 class="picker"
                 aria-label="Label"
-                title="Changing the label does not move the files"
+                title="Changing the label leaves the files where they are. A label with its own folder offers to move them."
                 value={store.labelOf(torrent)?.id ?? ''}
                 onchange={(e) => pickLabel(e.currentTarget)}
               >

@@ -12,6 +12,14 @@ const slow = typeof location !== 'undefined' && location.search.includes('slow')
 const idle = typeof location !== 'undefined' && location.search.includes('idle');
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** How long a move asked for in the preview shows as under way. */
+export const MOVE_TAKES = 6000;
+
+/** Whether a torrent's files are in a folder, or in its own folder inside it. */
+function isIn(t: { name: string; output_folder: string }, folder: string): boolean {
+  return t.output_folder === folder || t.output_folder === `${folder}/${t.name}`;
+}
+
 export async function invoke<T>(cmd: string, args?: Record<string, any>): Promise<T> {
   if (slow && (cmd === 'bootstrap' || cmd === 'list_torrents')) await delay(2500);
   switch (cmd) {
@@ -176,6 +184,50 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
     }
     case 'restore_torrent':
       return 0 as T;
+    case 'torrents_elsewhere':
+      return live
+        .filter((t) => (args?.ids ?? []).includes(t.id) && t.has_metadata)
+        .filter((t) => !isIn(t, String(args?.folder)))
+        .map((t) => t.id) as T;
+    case 'move_torrents': {
+      const folder = String(args?.folder);
+      const asked = live.filter((t) => (args?.ids ?? []).includes(t.id));
+      const refused = asked
+        .filter((t) => !t.has_metadata)
+        .map((t) => ({
+          name: t.name,
+          reason: 'Its details have not arrived yet, so there is nothing to move.'
+        }));
+      const moving = asked.filter((t) => t.has_metadata && !isIn(t, folder));
+      const was = new Map(moving.map((t) => [t.id, t]));
+      live = live.map((t) =>
+        was.has(t.id)
+          ? {
+              ...t,
+              state: 'moving',
+              output_folder: folder,
+              download_speed: 0,
+              upload_speed: 0,
+              queued: false,
+              waiting_for_space: false
+            }
+          : t
+      );
+      // Long enough to see the row say where its files are going.
+      setTimeout(() => {
+        live = live.map((t) =>
+          was.has(t.id) && t.state === 'moving'
+            ? { ...was.get(t.id)!, label: t.label, output_folder: folder }
+            : t
+        );
+      }, MOVE_TAKES);
+      return {
+        moving: moving.length,
+        later: 0,
+        already: asked.length - moving.length - refused.length,
+        refused
+      } as T;
+    }
     case 'test_notification':
       return undefined as T;
     case 'torrent_action':

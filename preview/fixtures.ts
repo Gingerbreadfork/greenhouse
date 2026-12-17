@@ -615,6 +615,7 @@ export const activity = [
   { at: ago(21), kind: 'waiting', title: 'OpenStreetMap — planet extract, Europe (PBF)', detail: '812 MB free on /home/you/Media, less than the 1.0 GB to keep free' },
   { at: ago(38), kind: 'finished', title: 'debian-13.1.0-amd64-netinst.iso', detail: null },
   { at: ago(39), kind: 'moved', title: 'debian-13.1.0-amd64-netinst.iso', detail: 'Moved to /home/you/Downloads' },
+  { at: ago(95), kind: 'moved', title: 'Cosmos Laundromat — open movie source files', detail: 'Moved to /home/you/Media/Open movies' },
   { at: ago(180), kind: 'stopped', title: 'LibriVox — The Wind in the Willows (audiobook, FLAC)', detail: 'Reached a ratio of 2' },
   { at: ago(60 * 26), kind: 'failed', title: 'broken-upload.torrent', detail: 'error decoding the torrent file' },
   { at: ago(60 * 27), kind: 'added', title: 'Cosmos Laundromat — open movie source files', detail: 'Added from the watch folder' },

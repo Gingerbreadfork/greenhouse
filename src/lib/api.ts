@@ -10,6 +10,7 @@ import type {
   CommitResult,
   EngineInfo,
   FeedStatus,
+  MoveStarted,
   NetInterface,
   PlayResult,
   SessionSummary,
@@ -87,5 +88,10 @@ export const api = {
   saveTorrentFiles: (ids: number[], folder: string) =>
     invoke<SavedTorrentFiles>('save_torrent_files', { ids, folder }),
   forgetTorrent: (id: number) => invoke<RestoreToken>('forget_torrent', { id }),
-  restoreTorrent: (token: RestoreToken) => invoke<number>('restore_torrent', { token })
+  restoreTorrent: (token: RestoreToken) => invoke<number>('restore_torrent', { token }),
+  moveTorrents: (ids: number[], folder: string) =>
+    invoke<MoveStarted>('move_torrents', { ids, folder }),
+  /** Which of these torrents have files that are not in that folder. */
+  torrentsElsewhere: (ids: number[], folder: string) =>
+    invoke<number[]>('torrents_elsewhere', { ids, folder })
 };

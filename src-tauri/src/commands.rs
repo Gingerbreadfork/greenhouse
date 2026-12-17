@@ -15,6 +15,8 @@ use crate::background;
 use crate::engine::{self, SessionSummary, TorrentDetail, TorrentRow};
 use crate::feeds::{self, FeedStatus, FeedsState};
 use crate::labels;
+use crate::relocate;
+use crate::resume;
 use crate::seeding::SeedLedger;
 use crate::stream::StreamServer;
 use crate::supervisor::{Holds, MoveJournal};
@@ -48,6 +50,8 @@ pub struct AppState {
     pub moving: Mutex<HashMap<String, TorrentRow>>,
     /// The same moves as kept on disk, so quitting does not lose them.
     pub unfinished_moves: Mutex<MoveJournal>,
+    /// Held by the move that is using the disk, so they go one at a time.
+    pub move_gate: tokio::sync::Mutex<()>,
     pub activity: Mutex<ActivityLog>,
     /// Serves files to a media player while they download.
     pub stream: Option<StreamServer>,
@@ -1585,6 +1589,9 @@ async fn commit_resolved(
         ..Default::default()
     };
 
+    if let Some(info_hash) = staged.info_hash.as_deref() {
+        resume::clear_unclaimed(state, info_hash).await;
+    }
     let response = state
         .session()
         .add_torrent(add, Some(opts))
@@ -1663,13 +1670,21 @@ fn folder_name(name: &str, for_windows: bool) -> Option<String> {
 /// Where the files finally live: the base folder, plus the torrent's own
 /// sub-folder when it holds more than one file.
 fn explicit_output_folder(base: &str, staged: &Staged) -> String {
-    let mut path = PathBuf::from(base.trim());
-    if staged.files.len() > 1 {
-        if let Some(name) = safe_name(staged) {
+    folder_in(Path::new(base.trim()), staged.name.as_deref(), staged.files.len())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A torrent's folder under `base`: the base itself, or a sub-folder named
+/// after the torrent when it holds more than one file.
+fn folder_in(base: &Path, name: Option<&str>, files: usize) -> PathBuf {
+    let mut path = base.to_path_buf();
+    if files > 1 {
+        if let Some(name) = name.and_then(|name| folder_name(name, cfg!(windows))) {
             path.push(name);
         }
     }
-    path.to_string_lossy().into_owned()
+    path
 }
 
 /// Inside the incomplete folder every torrent gets its own sub-folder, so the
@@ -1790,7 +1805,7 @@ async fn apply_trackers_inner(
     } else {
         torrentsrc::merge_trackers(&[&existing, &trackers])
     };
-    // Adding it again checks every file again, so not without a reason.
+    // Adding it again drops its peers, so not without a reason.
     if same_trackers(&merged, &existing) {
         return Ok(ApplyTrackersResult {
             id,
@@ -1810,27 +1825,29 @@ async fn apply_trackers_inner(
                 .map(Bytes::from)
         });
 
-    state
-        .session()
-        .delete(id.into(), false)
-        .await
-        .map_err(|e| format!("could not detach the torrent: {e}"))?;
+    // The files are not touched, so what the engine has verified still holds.
+    resume::keep(state, id);
+    if let Err(e) = state.session().delete(id.into(), false).await {
+        resume::discard(&state.paths, &info_hash);
+        return Err(format!("could not detach the torrent: {e}"));
+    }
 
-    let opts = || AddTorrentOptions {
+    let place = Place {
+        output_folder: &output_folder,
+        only_files: &only_files,
         paused,
-        overwrite: true,
-        output_folder: Some(output_folder.clone()),
-        only_files: only_files.clone(),
-        ..Default::default()
+        id: Some(id),
+        verified: true,
     };
     let (hash, name, bytes) = (&info_hash, name.as_deref(), bytes.as_ref());
 
-    let handle = match attach(state, hash, name, bytes, &merged, opts()).await {
+    let handle = match attach(state, hash, name, bytes, &merged, place).await {
         Ok((_, handle)) => handle,
         Err(e) => {
             // Re-attaching failed, so put the torrent back as it was rather
             // than leaving it detached from the session.
-            let restored = attach(state, hash, name, bytes, &existing, opts()).await.is_ok();
+            let restored = attach(state, hash, name, bytes, &existing, place).await.is_ok();
+            resume::discard(&state.paths, &info_hash);
             return Err(if restored {
                 format!("Could not add those trackers, so the torrent was left as it was: {e}")
             } else {
@@ -1863,6 +1880,19 @@ fn same_trackers(a: &[String], b: &[String]) -> bool {
     set(a) == set(b)
 }
 
+/// Where and how a torrent that left the session goes back into it.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    output_folder: &'a str,
+    only_files: &'a Option<Vec<usize>>,
+    paused: bool,
+    /// The id it had, which keeps its place in the queue while it is free.
+    id: Option<usize>,
+    /// The files are as the engine last verified them, so what was kept of
+    /// that check may stand in for a new one.
+    verified: bool,
+}
+
 /// Adds a torrent that announces to exactly `trackers`, from its file when
 /// there is one and from a magnet link otherwise.
 async fn attach(
@@ -1871,24 +1901,56 @@ async fn attach(
     name: Option<&str>,
     bytes: Option<&Bytes>,
     trackers: &[String],
-    mut opts: AddTorrentOptions,
+    place: Place<'_>,
 ) -> Result<(usize, Arc<librqbit::ManagedTorrent>), String> {
-    let add = match bytes {
-        Some(bytes) => match announcing(bytes, trackers) {
-            Some(rewritten) => AddTorrent::from_bytes(rewritten),
-            None => {
-                opts.trackers = Some(trackers.to_vec());
-                AddTorrent::from_bytes(bytes.clone())
-            }
-        },
-        None => AddTorrent::from_url(magnet_for(info_hash, name, trackers)),
-    };
-    match state.session().add_torrent(add, Some(opts)).await.map_err(err)? {
-        AddTorrentResponse::Added(id, handle) | AddTorrentResponse::AlreadyManaged(id, handle) => {
-            Ok((id, handle))
-        }
-        AddTorrentResponse::ListOnly(_) => Err("engine returned no torrent".into()),
+    let folder = Path::new(place.output_folder);
+    let resumed = place.verified
+        && resume::put_back(state, info_hash, place.only_files, folder).await;
+    if !resumed {
+        resume::clear_unclaimed(state, info_hash).await;
     }
+
+    let mut id = place.id;
+    let added = loop {
+        let mut opts = AddTorrentOptions {
+            paused: place.paused,
+            overwrite: true,
+            output_folder: Some(place.output_folder.to_string()),
+            only_files: place.only_files.clone(),
+            preferred_id: id,
+            ..Default::default()
+        };
+        let add = match bytes {
+            Some(bytes) => match announcing(bytes, trackers) {
+                Some(rewritten) => AddTorrent::from_bytes(rewritten),
+                None => {
+                    opts.trackers = Some(trackers.to_vec());
+                    AddTorrent::from_bytes(bytes.clone())
+                }
+            },
+            None => AddTorrent::from_url(magnet_for(info_hash, name, trackers)),
+        };
+        match state.session().add_torrent(add, Some(opts)).await.map_err(err) {
+            // Another torrent was given the id while this one was away.
+            Ok(AddTorrentResponse::AlreadyManaged(_, other))
+                if id.is_some() && other.info_hash().as_string() != info_hash =>
+            {
+                id = None;
+            }
+            Ok(AddTorrentResponse::Added(id, handle))
+            | Ok(AddTorrentResponse::AlreadyManaged(id, handle)) => break Ok((id, handle)),
+            Ok(AddTorrentResponse::ListOnly(_)) => break Err("engine returned no torrent".into()),
+            Err(e) => break Err(e),
+        }
+    };
+
+    match &added {
+        Ok(_) if place.verified => resume::discard(&state.paths, info_hash),
+        // Not left for a later add of the same torrent to find.
+        Err(_) if resumed => resume::withdraw(&state.paths, info_hash),
+        _ => {}
+    }
+    added
 }
 
 fn magnet_for(info_hash: &str, name: Option<&str>, trackers: &[String]) -> String {
@@ -2199,6 +2261,9 @@ pub struct RestoreToken {
     pub trackers: Vec<String>,
     pub only_files: Option<Vec<usize>>,
     pub paused: bool,
+    /// The id it had in the list, which is its place in the queue.
+    #[serde(default)]
+    pub id: Option<usize>,
 }
 
 /// Detaches a torrent but leaves the files, returning what is needed to undo it.
@@ -2235,6 +2300,7 @@ pub async fn restore_token(state: &AppState, id: usize) -> CmdResult<RestoreToke
             .collect(),
         only_files: handle.only_files(),
         paused: handle.is_paused(),
+        id: Some(id),
     };
     if let Some(bytes) = handle.metadata.load().as_ref().map(|m| m.torrent_bytes.clone()) {
         let _ = tokio::fs::write(state.paths.source_file(&token.info_hash), &bytes).await;
@@ -2261,14 +2327,24 @@ pub async fn restore_torrent(
 }
 
 pub async fn restore_inner(state: &AppState, token: RestoreToken) -> CmdResult<usize> {
+    restore_with(state, token, false).await
+}
+
+/// Puts a torrent back as the token describes it. `verified` says its files
+/// are exactly as the engine last checked them, so it need not check again.
+pub async fn restore_with(
+    state: &AppState,
+    token: RestoreToken,
+    verified: bool,
+) -> CmdResult<usize> {
     let source = state.paths.source_file(&token.info_hash);
     let bytes = tokio::fs::read(&source).await.ok().map(Bytes::from);
-    let opts = AddTorrentOptions {
+    let place = Place {
+        output_folder: &token.output_folder,
+        only_files: &token.only_files,
         paused: token.paused,
-        overwrite: true,
-        output_folder: Some(token.output_folder.clone()),
-        only_files: token.only_files.clone(),
-        ..Default::default()
+        id: token.id,
+        verified,
     };
     attach(
         state,
@@ -2276,11 +2352,209 @@ pub async fn restore_inner(state: &AppState, token: RestoreToken) -> CmdResult<u
         token.name.as_deref(),
         bytes.as_ref(),
         &token.trackers,
-        opts,
+        place,
     )
     .await
     .map(|(id, _)| id)
     .map_err(|e| format!("could not put the torrent back: {e}"))
+}
+
+/// What moving a torrent to a folder comes to.
+pub enum Planned {
+    /// Its files are there already.
+    Already,
+    /// It is still downloading into the incomplete folder, and goes to
+    /// `destination` when it finishes.
+    Later { destination: String },
+    /// Its files move now. The row is the torrent as shown meanwhile.
+    Now(TorrentRow, relocate::Plan),
+}
+
+/// Works out what moving a torrent into `base` means: which of the files in
+/// its folder are its own, and where each one goes.
+pub fn plan_move(state: &AppState, info_hash: &str, base: &Path) -> CmdResult<Planned> {
+    if state.moving.lock().contains_key(info_hash) {
+        return Err("Its files are already being moved.".into());
+    }
+    let handle = librqbit::api::TorrentIdOrHash::parse(info_hash)
+        .ok()
+        .and_then(|hash| state.session().get(hash))
+        .ok_or("It is no longer in the list.")?;
+    let files: Vec<(PathBuf, bool)> = handle
+        .with_metadata(|m| {
+            m.file_infos
+                .iter()
+                .map(|file| (file.relative_filename.clone(), file.attrs.padding))
+                .collect()
+        })
+        .map_err(|_| "Its details have not arrived yet, so there is nothing to move.")?;
+    let name = handle.name();
+    let target = folder_in(base, name.as_deref(), files.len());
+
+    if let Some(waiting) = state.pending_moves.lock().get(info_hash) {
+        return Ok(if same_folder(Path::new(waiting), &target) {
+            Planned::Already
+        } else {
+            Planned::Later { destination: target.to_string_lossy().into_owned() }
+        });
+    }
+
+    let from = handle.output_folder().to_path_buf();
+    if same_folder(&from, &target) {
+        return Ok(Planned::Already);
+    }
+    // A folder made for this torrent alone, as one with several files gets.
+    let own_folder = files.len() > 1
+        && from
+            .parent()
+            .is_some_and(|parent| folder_in(parent, name.as_deref(), files.len()) == from);
+    if own_folder && resolved(&target).starts_with(resolved(&from)) {
+        return Err("That folder is inside the one being moved.".into());
+    }
+
+    let row = engine::collect_rows(&state.session())
+        .into_iter()
+        .find(|row| row.info_hash == info_hash)
+        .ok_or("It is no longer in the list.")?;
+    let shown = TorrentRow {
+        state: "moving".into(),
+        output_folder: target.to_string_lossy().into_owned(),
+        download_speed: 0,
+        upload_speed: 0,
+        ..row
+    };
+    let plan = relocate::Plan {
+        from,
+        to: target,
+        // A padding file is never written to disk.
+        files: files.into_iter().filter(|(_, padding)| !padding).map(|(file, _)| file).collect(),
+        own_folder,
+    };
+    Ok(Planned::Now(shown, plan))
+}
+
+/// Whether two paths name the same folder, however each is written.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    resolved(a) == resolved(b)
+}
+
+/// A path with its links followed, as far along it as folders exist.
+fn resolved(path: &Path) -> PathBuf {
+    let Some(existing) = path.ancestors().find(|p| p.exists()) else {
+        return path.to_path_buf();
+    };
+    let rest = path.strip_prefix(existing).unwrap_or(Path::new(""));
+    match existing.canonicalize() {
+        Ok(real) => real.join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+#[derive(Serialize, Default, Debug)]
+pub struct MoveStarted {
+    /// Torrents whose files are being moved, one after another.
+    pub moving: usize,
+    /// Downloads still in the incomplete folder, which go there when they
+    /// finish.
+    pub later: usize,
+    /// Torrents whose files are there already.
+    pub already: usize,
+    /// Torrents that stay where they are, each with the reason.
+    pub refused: Vec<MoveRefused>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct MoveRefused {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Moves the files of each torrent into a folder, taking only what belongs
+/// to the torrent and leaving everything else in its old folder alone.
+#[tauri::command]
+pub async fn move_torrents(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    ids: Vec<usize>,
+    folder: String,
+) -> CmdResult<MoveStarted> {
+    move_torrents_inner(&app, &state, ids, folder).await
+}
+
+pub async fn move_torrents_inner<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    ids: Vec<usize>,
+    folder: String,
+) -> CmdResult<MoveStarted> {
+    let base = PathBuf::from(folder.trim());
+    if !base.is_absolute() {
+        return Err("Choose a folder to move them to.".into());
+    }
+
+    let mut started = MoveStarted::default();
+    let mut now = Vec::new();
+    for id in ids {
+        let Some(handle) = state.session().get(id.into()) else {
+            continue;
+        };
+        let hash = handle.info_hash().as_string();
+        let name = handle.name().unwrap_or_else(|| hash.clone());
+        match plan_move(state, &hash, &base) {
+            Ok(Planned::Already) => started.already += 1,
+            Ok(Planned::Later { destination }) => {
+                state.pending_moves.lock().insert(hash, destination);
+                started.later += 1;
+            }
+            Ok(Planned::Now(_, plan)) => now.push((hash, name, plan)),
+            Err(reason) => started.refused.push(MoveRefused { name, reason }),
+        }
+    }
+
+    // Looking at every file can be slow on a disk that is.
+    let checked = tokio::task::spawn_blocking(move || {
+        let mut batch = relocate::Batch::default();
+        now.into_iter()
+            .map(|(hash, name, plan)| (hash, name, relocate::check(&plan, &mut batch)))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(err)?;
+
+    let mut queue = Vec::new();
+    for (hash, name, outcome) in checked {
+        match outcome {
+            Ok(()) => queue.push(hash),
+            Err(reason) => started.refused.push(MoveRefused { name, reason }),
+        }
+    }
+    started.moving = queue.len();
+    if !queue.is_empty() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(crate::supervisor::relocate_each(app, queue, base));
+    }
+    Ok(started)
+}
+
+/// Which of these torrents have files that a move to `folder` would move,
+/// now or once they finish.
+#[tauri::command(async)]
+pub fn torrents_elsewhere(
+    state: tauri::State<'_, AppState>,
+    ids: Vec<usize>,
+    folder: String,
+) -> Vec<usize> {
+    elsewhere(&state, ids, Path::new(folder.trim()))
+}
+
+fn elsewhere(state: &AppState, ids: Vec<usize>, base: &Path) -> Vec<usize> {
+    ids.into_iter()
+        .filter(|id| {
+            let hash = state.session().get((*id).into()).map(|h| h.info_hash().as_string());
+            let planned = hash.map(|hash| plan_move(state, &hash, base));
+            matches!(planned, Some(Ok(Planned::Later { .. } | Planned::Now(..))))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2437,6 +2711,7 @@ mod tests {
             pending_moves: Mutex::new(pending_moves),
             moving: Mutex::new(HashMap::new()),
             unfinished_moves: Mutex::new(MoveJournal::load(root.join("moving.json"))),
+            move_gate: tokio::sync::Mutex::new(()),
             activity: Mutex::new(ActivityLog::load(root.join("activity.json"))),
             stream: None,
             startup_warnings: vec![],
@@ -2854,7 +3129,6 @@ mod tests {
             let token = forget_inner(&state, id).await.unwrap();
             assert_eq!(reqwest::get(&url).await.unwrap().status(), 404);
             let again = restore_inner(&state, token).await.unwrap();
-            assert_ne!(again, id);
             let handle = state.session().get(again.into()).unwrap();
             handle.wait_until_initialized().await.unwrap();
             assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
@@ -4492,7 +4766,9 @@ mod tests {
             let two = make_torrent(&root.join("two"), "Two", b"second", &[]).await;
             let one = add_file_with_defaults(&state, "one".into(), one).await.unwrap().id.unwrap();
             add_file_with_defaults(&state, "two".into(), two).await.unwrap();
-            let rows = rows_with_totals(&state);
+            // The engine lists torrents in no particular order.
+            let mut rows = rows_with_totals(&state);
+            rows.sort_by_key(|r| r.id);
             let hashes: Vec<String> = rows.iter().map(|r| r.info_hash.clone()).collect();
             let folders: Vec<String> = rows.iter().map(|r| r.output_folder.clone()).collect();
             let carried = || -> Vec<Option<String>> {
@@ -4515,8 +4791,9 @@ mod tests {
             let both = [Some("films".to_string()), Some("linux".to_string())];
             assert_eq!(carried(), both);
             assert_eq!([on_disk(&hashes[0]), on_disk(&hashes[1])], both);
-            let after: Vec<String> =
-                rows_with_totals(&state).iter().map(|r| r.output_folder.clone()).collect();
+            let mut after = rows_with_totals(&state);
+            after.sort_by_key(|r| r.id);
+            let after: Vec<String> = after.iter().map(|r| r.output_folder.clone()).collect();
             assert_eq!(after, folders, "giving a label moved the files");
 
             set_label(app.state(), vec![hashes[1].clone()], None).unwrap();
@@ -4635,6 +4912,584 @@ mod tests {
             let queued = state.staged.lock()[&pending[0].token].queued.clone().unwrap();
             assert_eq!(queued.request.label.as_deref(), Some("films"));
             assert_eq!(queued.request.download_dir, "");
+        });
+    }
+
+    const PART: usize = 2 * 16 * 1024;
+
+    /// An engine that keeps its session where the app's does, each torrent's
+    /// verified pieces included.
+    async fn resuming_engine(root: PathBuf, _: Settings) -> anyhow::Result<engine::Engine> {
+        let session = Session::new_with_opts(
+            root.join("downloads"),
+            librqbit::SessionOptions {
+                dht: None,
+                listen: None,
+                disable_local_service_discovery: true,
+                fastresume: true,
+                persistence: Some(librqbit::SessionPersistenceConfig::Json {
+                    folder: Some(root.join("data").join("session")),
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(engine::Engine {
+            session,
+            bound_interface: None,
+            blocklist_active: false,
+            blocklist_loaded: None,
+            warnings: vec![],
+        })
+    }
+
+    /// A mock app whose engine keeps its session on disk, and its root folder.
+    async fn resuming_app(name: &str) -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
+        let app = test_app(name, false).await;
+        let state = app.state::<AppState>();
+        let root = PathBuf::from(state.settings.read().download_dir.clone())
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let build = |settings: Settings| resuming_engine(root.clone(), settings);
+        restart_engine_with(app.handle(), &state, build).await.unwrap();
+        (app, root)
+    }
+
+    fn part(seed: usize) -> Vec<u8> {
+        (0..PART).map(|i| ((i * 7 + seed) % 251) as u8).collect()
+    }
+
+    /// A torrent called Release with two files of two pieces each, the second
+    /// of a type that is skipped by default.
+    async fn two_part_torrent(root: &Path) -> Bytes {
+        let payload = root.join("made").join("Release");
+        std::fs::create_dir_all(&payload).unwrap();
+        std::fs::write(payload.join("a.bin"), part(1)).unwrap();
+        std::fs::write(payload.join("b.exe"), part(2)).unwrap();
+        librqbit::create_torrent(
+            &payload,
+            librqbit::CreateTorrentOptions {
+                name: None,
+                trackers: vec!["udp://127.0.0.1:1/announce".into()],
+                piece_length: Some(16 * 1024),
+            },
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap()
+    }
+
+    /// Adds the two part torrent with only its first file in `folder`, and
+    /// once that has been checked puts the second file there unseen. The
+    /// engine goes on knowing of two pieces. A new check would find four.
+    async fn add_half_known(state: &AppState, root: &Path, folder: &Path) -> usize {
+        let torrent = two_part_torrent(root).await;
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("a.bin"), part(1)).unwrap();
+        let id = add_file_with_defaults(state, "a".into(), torrent).await.unwrap().id.unwrap();
+        settle(state, id).await;
+        assert_eq!(pieces_held(state, id), 2);
+        std::fs::write(folder.join("b.exe"), part(2)).unwrap();
+        id
+    }
+
+    async fn settle(state: &AppState, id: usize) {
+        let handle = state.session().get(id.into()).unwrap();
+        handle.wait_until_initialized().await.unwrap();
+    }
+
+    /// How many pieces the engine believes it has.
+    fn pieces_held(state: &AppState, id: usize) -> u32 {
+        let have = engine::torrent_pieces(&state.api(), id).unwrap().have.unwrap();
+        have.chars().map(|digit| digit.to_digit(16).unwrap().count_ones()).sum()
+    }
+
+    fn kept_records(state: &AppState) -> usize {
+        std::fs::read_dir(state.paths.resume_dir()).map(|dir| dir.count()).unwrap_or(0)
+    }
+
+    /// Waits for a torrent to be back in the list with its files in `folder`.
+    async fn arrived(state: &AppState, info_hash: &str, folder: &Path) -> TorrentRow {
+        for _ in 0..200 {
+            let row = rows_with_totals(state).into_iter().find(|r| r.info_hash == info_hash);
+            let row = row.expect("it dropped out of the list");
+            let there = Path::new(&row.output_folder) == folder && row.state != "moving";
+            if there && state.moving.lock().is_empty() {
+                settle(state, row.id).await;
+                return rows_with_totals(state)
+                    .into_iter()
+                    .find(|r| r.info_hash == info_hash)
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("it never got to {}", folder.display());
+    }
+
+    /// What a move reports is read by `MoveStarted` in `src/lib/types.ts`.
+    #[test]
+    fn a_move_reports_in_the_agreed_shape() {
+        let started = MoveStarted {
+            moving: 2,
+            later: 1,
+            already: 0,
+            refused: vec![MoveRefused { name: "a".into(), reason: "b".into() }],
+        };
+        assert_eq!(
+            serde_json::to_value(started).unwrap(),
+            serde_json::json!({
+                "moving": 2,
+                "later": 1,
+                "already": 0,
+                "refused": [{ "name": "a", "reason": "b" }]
+            })
+        );
+    }
+
+    /// An undo made before a torrent's place in the list was kept still works.
+    #[test]
+    fn a_restore_token_saved_without_an_id_still_loads() {
+        let json = serde_json::json!({
+            "info_hash": "cab507494d02ebb1178b38f2e9d7be299c86b862",
+            "name": "a",
+            "output_folder": "/dl",
+            "trackers": [],
+            "only_files": null,
+            "paused": false
+        });
+        let token: RestoreToken = serde_json::from_value(json).unwrap();
+        assert_eq!(token.id, None);
+    }
+
+    /// Changing the trackers of a torrent adds it again with what the engine
+    /// had verified, in the place it had in the list.
+    #[test]
+    fn a_tracker_change_does_not_check_the_files_again() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("resume-trackers").await;
+            let state = app.state::<AppState>();
+            let id = add_half_known(&state, &root, &root.join("downloads").join("Release")).await;
+            assert_eq!(engine::collect_rows(&state.session())[0].state, "seeding");
+
+            let fresh = "udp://127.0.0.1:2/announce";
+            let applied = apply_trackers_inner(&state, id, vec![fresh.into()], false).await.unwrap();
+            assert_eq!((applied.id, applied.added), (id, 1));
+            settle(&state, id).await;
+            assert_eq!(pieces_held(&state, id), 2, "every file was checked again");
+            assert!(engine::collect_rows(&state.session())[0].finished);
+            assert_eq!(kept_records(&state), 0);
+
+            // Put back without what was kept, the files are checked and the
+            // second one is found.
+            let token = forget_inner(&state, id).await.unwrap();
+            assert_eq!(restore_inner(&state, token).await.unwrap(), id);
+            settle(&state, id).await;
+            assert_eq!(pieces_held(&state, id), 4);
+        });
+    }
+
+    /// What was kept of a check is handed back only for the same torrent,
+    /// the same choice of files, and files that are all there.
+    #[test]
+    fn a_kept_check_is_only_good_for_the_same_files() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("resume-guard").await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let folder = root.join("downloads").join("Release");
+            let id = add_half_known(&state, &root, &folder).await;
+            let handle = state.session().get(id.into()).unwrap();
+            let (hash, chosen) = (handle.info_hash().as_string(), handle.only_files());
+            assert_eq!(chosen.as_ref().map(Vec::len), Some(1));
+            drop(handle);
+            let in_session = state.paths.session_dir().join(format!("{hash}.bitv"));
+
+            assert!(resume::keep(&state, id));
+            assert!(
+                !resume::put_back(&state, &hash, &chosen, &folder).await,
+                "handed back for a torrent that is still in the list"
+            );
+            detach(&state, id).await.unwrap();
+
+            assert!(!resume::put_back(&state, &hash, &None, &folder).await);
+            assert!(!in_session.exists());
+            assert!(!resume::put_back(&state, &hash, &chosen, &root.join("elsewhere")).await);
+            let whole = std::fs::read(folder.join("a.bin")).unwrap();
+            std::fs::write(folder.join("a.bin"), &whole[..PART - 1]).unwrap();
+            assert!(!resume::put_back(&state, &hash, &chosen, &folder).await);
+            assert!(!in_session.exists());
+
+            std::fs::write(folder.join("a.bin"), &whole).unwrap();
+            assert!(resume::put_back(&state, &hash, &chosen, &folder).await);
+            assert!(in_session.exists());
+            resume::withdraw(&state.paths, &hash);
+            assert!(!in_session.exists());
+        });
+    }
+
+    /// What a run that stopped part way left behind is cleared at launch,
+    /// along with anything it had handed the engine for a torrent that never
+    /// came back.
+    #[test]
+    fn a_check_kept_by_a_run_that_stopped_is_not_used() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("resume-leftovers").await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let id = add_half_known(&state, &root, &root.join("downloads").join("Release")).await;
+            let live = state.session().get(id.into()).unwrap().info_hash().as_string();
+            let gone = "cab507494d02ebb1178b38f2e9d7be299c86b862";
+            let in_session = |hash: &str| state.paths.session_dir().join(format!("{hash}.bitv"));
+
+            assert!(resume::keep(&state, id));
+            let record = state.paths.resume_dir().join(format!("{live}.json"));
+            std::fs::copy(&record, state.paths.resume_dir().join(format!("{gone}.json"))).unwrap();
+            std::fs::write(in_session(gone), [0xff]).unwrap();
+            assert!(in_session(&live).exists());
+
+            resume::clear_leftovers(&state);
+            assert_eq!(kept_records(&state), 0);
+            assert!(!in_session(gone).exists());
+            assert!(in_session(&live).exists(), "a torrent in the list lost its record");
+        });
+    }
+
+    /// Moving a torrent takes its own files, leaves whatever else is in the
+    /// folder, and brings the torrent back as it was.
+    #[test]
+    fn a_moved_torrent_takes_its_files_and_keeps_its_state() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("move-to").await;
+            let state = app.state::<AppState>();
+            {
+                let mut settings = state.settings.write();
+                settings.start_paused = true;
+                settings.labels = vec![labels::Label {
+                    id: "films".into(),
+                    name: "Films".into(),
+                    ..Default::default()
+                }];
+            }
+            let from = root.join("downloads").join("Release");
+            let id = add_half_known(&state, &root, &from).await;
+            std::fs::write(from.join("notes.txt"), b"mine").unwrap();
+
+            let before = engine::collect_rows(&state.session()).remove(0);
+            let hash = before.info_hash.clone();
+            let chosen = state.session().get(id.into()).unwrap().only_files();
+            let trackers = trackers_of(&state, id);
+            labels::assign(&state, &[hash.clone()], Some("films")).unwrap();
+            state.queue_paused.lock().insert(hash.clone());
+            state.seeding.lock().record(&TorrentRow { uploaded_bytes: 500, ..before.clone() }, 0);
+
+            let films = root.join("films");
+            let folder = films.to_string_lossy().into_owned();
+            assert_eq!(elsewhere(&state, vec![id], &films), [id]);
+            let started = move_torrents_inner(app.handle(), &state, vec![id], folder.clone())
+                .await
+                .unwrap();
+            assert_eq!((started.moving, started.refused.len()), (1, 0), "{started:?}");
+            let to = films.join("Release");
+            let row = arrived(&state, &hash, &to).await;
+
+            assert_eq!(std::fs::read(to.join("a.bin")).unwrap(), part(1));
+            assert_eq!(std::fs::read(to.join("b.exe")).unwrap(), part(2));
+            assert_eq!(std::fs::read(from.join("notes.txt")).unwrap(), b"mine");
+            assert!(!from.join("a.bin").exists() && !from.join("b.exe").exists());
+
+            assert_eq!(pieces_held(&state, row.id), 2, "every file was checked again");
+            assert_eq!((row.id, row.state.as_str(), row.finished), (id, "complete", true));
+            assert_eq!(row.label.as_deref(), Some("films"));
+            assert!(row.queued, "the queue no longer holds it");
+            assert_eq!(row.uploaded_bytes, 500);
+            let handle = state.session().get(id.into()).unwrap();
+            assert!(handle.is_paused());
+            assert_eq!(handle.only_files(), chosen);
+            assert_eq!(trackers_of(&state, id), trackers);
+
+            let log = state.activity.lock().list();
+            let moved = log.iter().find(|e| e.kind == "moved").expect("nothing was recorded");
+            assert_eq!(moved.detail, Some(format!("Moved to {}", to.display())));
+            assert!(MoveJournal::load(root.join("moving.json")).is_empty());
+            assert_eq!(kept_records(&state), 0);
+
+            // Asked for again, there is nothing to do.
+            assert!(elsewhere(&state, vec![id], &films).is_empty());
+            let again = move_torrents_inner(app.handle(), &state, vec![id], folder).await.unwrap();
+            assert_eq!((again.moving, again.already), (0, 1));
+        });
+    }
+
+    /// A torrent of one file sits in a folder with everything else you have
+    /// downloaded. Only its file leaves, and the folder stays.
+    #[test]
+    fn one_file_is_moved_out_of_a_shared_folder() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("move-single", false).await;
+            let state = app.state::<AppState>();
+            let root = PathBuf::from(state.settings.read().download_dir.clone())
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            state.settings.write().start_paused = true;
+            let downloads = root.join("downloads");
+            std::fs::create_dir_all(&downloads).unwrap();
+            std::fs::write(downloads.join("mine.txt"), b"mine").unwrap();
+
+            let id = add_file_with_defaults(&state, "a".into(), Bytes::from(torrent_bytes(false)))
+                .await
+                .unwrap()
+                .id
+                .unwrap();
+            settle(&state, id).await;
+            let row = engine::collect_rows(&state.session()).remove(0);
+            assert_eq!(Path::new(&row.output_folder), downloads);
+            assert!(downloads.join("a").exists());
+
+            let films = root.join("films");
+            let folder = films.to_string_lossy().into_owned();
+            let started = move_torrents_inner(app.handle(), &state, vec![id], folder).await.unwrap();
+            assert_eq!(started.moving, 1, "{started:?}");
+            arrived(&state, &row.info_hash, &films).await;
+
+            assert!(films.join("a").exists() && !downloads.join("a").exists());
+            assert_eq!(std::fs::read(downloads.join("mine.txt")).unwrap(), b"mine");
+
+            // Emptied, the folder everything downloads to is still not removed.
+            std::fs::remove_file(downloads.join("mine.txt")).unwrap();
+            let back = downloads.to_string_lossy().into_owned();
+            move_torrents_inner(app.handle(), &state, vec![id], back).await.unwrap();
+            arrived(&state, &row.info_hash, &downloads).await;
+            assert!(films.exists() && downloads.join("a").exists());
+        });
+    }
+
+    /// Torrents moved together take the disk in turn.
+    #[test]
+    fn several_torrents_are_moved_one_after_another() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("move-many", false).await;
+            let state = app.state::<AppState>();
+            let root = PathBuf::from(state.settings.read().download_dir.clone())
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            state.settings.write().start_paused = true;
+            let mut ids = Vec::new();
+            for name in ["One", "Two", "Three"] {
+                let torrent = make_torrent(&root.join("made"), name, name.as_bytes(), &[]).await;
+                let added = add_file_with_defaults(&state, name.into(), torrent).await.unwrap();
+                settle(&state, added.id.unwrap()).await;
+                ids.push(added.id.unwrap());
+            }
+
+            let films = root.join("films");
+            let folder = films.to_string_lossy().into_owned();
+            let started = move_torrents_inner(app.handle(), &state, ids, folder).await.unwrap();
+            assert_eq!(started.moving, 3, "{started:?}");
+
+            let arrived = || {
+                let rows = rows_with_totals(&state);
+                assert_eq!(rows.len(), 3, "one dropped out of the list");
+                let there = |r: &&TorrentRow| Path::new(&r.output_folder).starts_with(&films);
+                rows.iter().filter(|r| r.state != "moving").filter(there).count()
+            };
+            for _ in 0..200 {
+                assert!(state.moving.lock().len() <= 1, "two were moving at once");
+                if arrived() == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(arrived(), 3);
+            for name in ["One", "Two", "Three"] {
+                assert!(films.join(name).join("a.bin").exists());
+                assert!(!root.join("downloads").join(name).exists(), "its emptied folder was left");
+            }
+        });
+    }
+
+    /// A move that cannot go ahead says why and touches nothing.
+    #[test]
+    fn a_move_that_cannot_go_ahead_is_refused() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("move-refused", false).await;
+            let state = app.state::<AppState>();
+            let root = PathBuf::from(state.settings.read().download_dir.clone())
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            state.settings.write().start_paused = true;
+            let torrent = make_torrent(&root.join("made"), "Release", b"some bytes", &[]).await;
+            let id = add_file_with_defaults(&state, "a".into(), torrent).await.unwrap().id.unwrap();
+            settle(&state, id).await;
+            let from = root.join("downloads").join("Release");
+            let ask = |folder: PathBuf| {
+                let folder = folder.to_string_lossy().into_owned();
+                move_torrents_inner(app.handle(), &state, vec![id], folder)
+            };
+            let untouched = || {
+                let rows = engine::collect_rows(&state.session());
+                let here = Path::new(&rows[0].output_folder) == from;
+                here && state.moving.lock().is_empty() && from.join("a.bin").exists()
+            };
+
+            // A file of the same name is already where one of its files would go.
+            let taken = root.join("taken");
+            std::fs::create_dir_all(taken.join("Release")).unwrap();
+            std::fs::write(taken.join("Release").join("b.bin"), b"theirs").unwrap();
+            let refused = ask(taken.clone()).await.unwrap();
+            assert_eq!((refused.moving, refused.refused.len()), (0, 1), "{refused:?}");
+            assert_eq!(refused.refused[0].name, "Release");
+            assert!(refused.refused[0].reason.contains("already there"), "{refused:?}");
+            assert!(untouched());
+            assert_eq!(std::fs::read(taken.join("Release").join("b.bin")).unwrap(), b"theirs");
+            assert!(!taken.join("Release").join("a.bin").exists());
+
+            // Into its own folder.
+            let refused = ask(from.clone()).await.unwrap();
+            assert!(refused.refused[0].reason.contains("inside"), "{refused:?}");
+            assert!(untouched());
+
+            // To where it already is.
+            let same = ask(root.join("downloads")).await.unwrap();
+            assert_eq!((same.already, same.moving, same.refused.len()), (1, 0, 0));
+            assert!(untouched());
+
+            assert!(ask(PathBuf::from("not/a/full/path")).await.is_err());
+
+            // Before its details arrive there are no files to speak of.
+            state.session().get(id.into()).unwrap().metadata.store(None);
+            let refused = ask(root.join("films")).await.unwrap();
+            assert!(refused.refused[0].reason.contains("details"), "{refused:?}");
+            assert!(elsewhere(&state, vec![id], &root.join("films")).is_empty());
+            assert!(!root.join("films").exists());
+        });
+    }
+
+    /// A download still in the incomplete folder is not moved. It goes to
+    /// the new folder when it finishes.
+    #[test]
+    fn a_download_in_the_incomplete_folder_changes_where_it_will_go() {
+        tauri::async_runtime::block_on(async {
+            let app = test_app("move-later", false).await;
+            let state = app.state::<AppState>();
+            let root = PathBuf::from(state.settings.read().download_dir.clone())
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            {
+                let mut settings = state.settings.write();
+                settings.start_paused = true;
+                settings.incomplete_dir = root.join("partial").to_string_lossy().into_owned();
+            }
+            let torrent = make_torrent(&root.join("made"), "Release", b"some bytes", &[]).await;
+            let id = add_file_with_defaults(&state, "a".into(), torrent).await.unwrap().id.unwrap();
+            settle(&state, id).await;
+            let row = engine::collect_rows(&state.session()).remove(0);
+            let waiting = || state.pending_moves.lock().get(&row.info_hash).cloned().map(PathBuf::from);
+            assert_eq!(waiting(), Some(root.join("downloads").join("Release")));
+
+            let films = root.join("films");
+            let folder = films.to_string_lossy().into_owned();
+            assert_eq!(elsewhere(&state, vec![id], &films), [id]);
+            let started = move_torrents_inner(app.handle(), &state, vec![id], folder.clone())
+                .await
+                .unwrap();
+            assert_eq!((started.later, started.moving), (1, 0), "{started:?}");
+            assert_eq!(waiting(), Some(films.join("Release")));
+            let now = engine::collect_rows(&state.session()).remove(0);
+            assert_eq!(now.output_folder, row.output_folder);
+            assert!(state.moving.lock().is_empty() && !films.exists());
+
+            let again = move_torrents_inner(app.handle(), &state, vec![id], folder).await.unwrap();
+            assert_eq!((again.later, again.already), (0, 1));
+        });
+    }
+
+    /// The move a finished download makes out of the incomplete folder keeps
+    /// what the engine had verified too.
+    #[test]
+    fn a_finished_download_is_not_checked_again_after_its_move() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("resume-move-out").await;
+            let state = app.state::<AppState>();
+            let partial = root.join("partial").to_string_lossy().into_owned();
+            {
+                let mut settings = state.settings.write();
+                settings.start_paused = true;
+                settings.incomplete_dir = partial.clone();
+            }
+            let torrent = two_part_torrent(&root).await;
+            let staged = resolve(&state.session(), &staged_file(torrent.to_vec()), &[]).await.unwrap();
+            let staging = PathBuf::from(staging_folder(&partial, &staged));
+            let id = add_half_known(&state, &root, &staging).await;
+
+            let rows = engine::collect_rows(&state.session());
+            assert!(rows[0].finished);
+            crate::supervisor::Supervisor::default().move_finished(app.handle(), &state, &rows);
+            let destination = root.join("downloads").join("Release");
+            let row = arrived(&state, &rows[0].info_hash, &destination).await;
+
+            assert_eq!(row.id, id);
+            assert!(destination.join("a.bin").exists() && !staging.exists());
+            assert_eq!(pieces_held(&state, id), 2, "every file was checked again");
+            assert_eq!(kept_records(&state), 0);
+        });
+    }
+
+    /// Quitting while a chosen move is under way leaves the torrent out of
+    /// the session. The next launch finishes the move, puts it back, and
+    /// checks its files, since it cannot know how far the move got.
+    #[test]
+    fn a_chosen_move_cut_short_is_finished_at_the_next_launch() {
+        tauri::async_runtime::block_on(async {
+            let (app, root) = resuming_app("move-to-resume").await;
+            let state = app.state::<AppState>();
+            state.settings.write().start_paused = true;
+            let from = root.join("downloads").join("Release");
+            let to = root.join("films").join("Release");
+            let id = add_half_known(&state, &root, &from).await;
+            std::fs::write(from.join("notes.txt"), b"mine").unwrap();
+
+            // As the move leaves things once one file has gone across.
+            let row = TorrentRow {
+                state: "moving".into(),
+                output_folder: to.to_string_lossy().into_owned(),
+                ..engine::collect_rows(&state.session()).remove(0)
+            };
+            let hash = row.info_hash.clone();
+            let token = restore_token(&state, id).await.unwrap();
+            assert!(resume::keep(&state, id));
+            detach(&state, id).await.unwrap();
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::rename(from.join("a.bin"), to.join("a.bin")).unwrap();
+            let journal = serde_json::json!({ &hash: {
+                "row": row,
+                "token": token,
+                "from": from,
+                "to": to,
+                "files": ["a.bin", "b.exe"],
+                "own_folder": true
+            }});
+            let kept = root.join("moving.json");
+            std::fs::write(&kept, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+            *state.unfinished_moves.lock() = MoveJournal::load(kept.clone());
+            resume::clear_leftovers(&state);
+            crate::supervisor::resume_moves(app.handle());
+            assert_eq!(rows_with_totals(&state)[0].state, "moving");
+            let row = arrived(&state, &hash, &to).await;
+
+            assert_eq!(row.id, id);
+            assert!(to.join("a.bin").exists() && to.join("b.exe").exists());
+            assert_eq!(std::fs::read(from.join("notes.txt")).unwrap(), b"mine");
+            assert!(!from.join("b.exe").exists());
+            assert_eq!(pieces_held(&state, id), 4, "the files were not checked");
+            assert!(MoveJournal::load(kept).is_empty());
         });
     }
 }

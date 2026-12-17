@@ -253,7 +253,9 @@
             </div>
             <p class="aside">
               Used when a torrent is added with this label. Giving the label to a torrent that is
-              already in your list does not move its files.
+              already in your list leaves its files where they are{draft.download_dir
+                ? ', and offers to move them here'
+                : ''}.
             </p>
 
             <div class="line">

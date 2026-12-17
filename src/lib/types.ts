@@ -330,6 +330,20 @@ export interface RestoreToken {
   trackers: string[];
   only_files: number[] | null;
   paused: boolean;
+  /** The id it had in the list, which is its place in the queue. */
+  id?: number | null;
+}
+
+/** What became of each torrent a move was asked for. */
+export interface MoveStarted {
+  /** Torrents whose files are being moved, one after another. */
+  moving: number;
+  /** Downloads still in the incomplete folder, which go there when they finish. */
+  later: number;
+  /** Torrents whose files are there already. */
+  already: number;
+  /** Torrents that stay where they are, each with the reason. */
+  refused: { name: string; reason: string }[];
 }
 
 export interface ApplyTrackersResult {

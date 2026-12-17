@@ -237,6 +237,12 @@ impl Paths {
         self.data_dir.join("moving.json")
     }
 
+    /// What the engine had verified of torrents that are out of the session
+    /// for a moment, by info hash.
+    pub fn resume_dir(&self) -> PathBuf {
+        self.data_dir.join("resume")
+    }
+
     /// The record of what Greenhouse has done.
     pub fn activity_file(&self) -> PathBuf {
         self.data_dir.join("activity.json")

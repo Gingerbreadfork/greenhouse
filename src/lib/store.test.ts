@@ -3,7 +3,7 @@ import pkg from '../../package.json';
 import { api } from './api';
 import { NO_LABEL } from './labels';
 import { store, toggleAction } from './store.svelte';
-import { listeners } from '../../preview/mocks/core';
+import { listeners, MOVE_TAKES } from '../../preview/mocks/core';
 import { restarts } from '../../preview/mocks/process';
 import { installed, offer } from '../../preview/mocks/updater';
 
@@ -187,7 +187,9 @@ describe('store', () => {
     expect(chosen().every((t) => t.label === films.id)).toBe(true);
     expect(store.labelCounts.get(films.id)).toBe(5);
     expect(store.toasts.at(-1)?.text).toBe('2 torrents labelled Open films');
-    expect(store.toasts.at(-1)?.detail).toBe('Their files stay where they are.');
+    // One of the two is a link still waiting for its details, with no files yet.
+    expect(store.toasts.at(-1)?.detail).toBe('1 of them has files elsewhere.');
+    expect(store.toasts.at(-1)?.action?.label).toBe('Move files there');
 
     // Nothing is sent for torrents that carry the label already.
     send.mockClear();
@@ -220,6 +222,87 @@ describe('store', () => {
 
     await store.patchSettings({ labels: before });
     store.clearFilters();
+  });
+
+  it('offers to move files into the folder of a label, and moves nothing unasked', async () => {
+    vi.useFakeTimers();
+    const films = store.labels.find((l) => l.name === 'Open films')!;
+    const archive = store.labels.find((l) => l.name === 'Archive')!;
+    const move = vi.spyOn(api, 'moveTorrents');
+    const sintel = () => store.torrents.find((t) => t.name.startsWith('Sintel'))!;
+    const before = sintel().state;
+
+    // A label with no folder of its own has nowhere to offer.
+    await store.setLabel([sintel()], archive.id);
+    expect(store.toasts.at(-1)?.detail).toBeUndefined();
+    expect(store.toasts.at(-1)?.action).toBeUndefined();
+
+    await store.setLabel([sintel()], films.id);
+    expect(store.toasts.at(-1)?.detail).toBe('Its files are still where they were.');
+    expect(move).not.toHaveBeenCalled();
+    expect(sintel().output_folder).toBe('/home/you/Downloads');
+
+    store.toasts.at(-1)?.action?.run();
+    await vi.waitFor(() => expect(sintel().state).toBe('moving'));
+    expect(move).toHaveBeenLastCalledWith([sintel().id], films.download_dir);
+    expect(sintel().output_folder).toBe(films.download_dir);
+    expect(store.toasts.at(-1)?.text).toBe(`Moving ${sintel().name}`);
+
+    // Already there, giving the label again offers nothing.
+    vi.advanceTimersByTime(MOVE_TAKES);
+    await store.setLabel([sintel()], null);
+    await store.setLabel([sintel()], films.id);
+    expect(sintel().state).toBe(before);
+    expect(store.toasts.at(-1)?.action).toBeUndefined();
+
+    await store.setLabel([sintel()], null);
+    move.mockRestore();
+    vi.useRealTimers();
+  });
+
+  it('says what became of each torrent a move was asked for', async () => {
+    const move = vi.spyOn(api, 'moveTorrents');
+    const [one, two] = store.torrents.filter((t) => t.state === 'paused');
+    const waiting = store.torrents.find((t) => !t.has_metadata)!;
+    const said = () => [store.toasts.at(-1)?.text, store.toasts.at(-1)?.detail];
+
+    // One with no details yet has no files, and is not asked for.
+    await store.moveTo([waiting, { ...one, state: 'moving' }], '/films');
+    expect(move).not.toHaveBeenCalled();
+
+    move.mockResolvedValueOnce({ moving: 1, later: 1, already: 0, refused: [] });
+    await store.moveTo([one, two, waiting], '/films');
+    expect(move).toHaveBeenLastCalledWith([one.id, two.id], '/films');
+    expect(said()).toEqual(['Moving 1 torrent', 'to /films. 1 more follows when it finishes.']);
+
+    move.mockResolvedValueOnce({ moving: 0, later: 2, already: 0, refused: [] });
+    await store.moveTo([one, two], '/films');
+    expect(said()).toEqual(['2 torrents will move when they finish', 'to /films']);
+
+    move.mockResolvedValueOnce({ moving: 0, later: 0, already: 1, refused: [] });
+    await store.moveTo([one], '/films');
+    expect(said()).toEqual([`${one.name} is already there`, undefined]);
+
+    const refused = [
+      { name: one.name, reason: '/films/a.bin is already there.' },
+      { name: two.name, reason: 'There is not enough room in /films: 2.0 GB needed, 1.0 GB free.' }
+    ];
+    move.mockResolvedValueOnce({ moving: 0, later: 0, already: 0, refused: [refused[0]] });
+    await store.moveTo([one], '/films');
+    expect(said()).toEqual([`Could not move ${one.name}`, '/films/a.bin is already there.']);
+    expect(store.toasts.at(-1)?.tone).toBe('bad');
+
+    move.mockResolvedValueOnce({ moving: 0, later: 0, already: 0, refused });
+    await store.moveTo([one, two], '/films');
+    expect(said()).toEqual([
+      '2 torrents could not be moved',
+      `${one.name}: /films/a.bin is already there.`
+    ]);
+
+    move.mockRejectedValueOnce('Choose a folder to move them to.');
+    await store.moveTo([one], 'films');
+    expect(said()).toEqual(['Could not move the files', 'Choose a folder to move them to.']);
+    move.mockRestore();
   });
 
   it('pauses a selection while any of it runs, and resumes it otherwise', () => {
