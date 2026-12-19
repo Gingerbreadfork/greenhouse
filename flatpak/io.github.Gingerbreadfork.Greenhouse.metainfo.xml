@@ -94,6 +94,11 @@
   </keywords>
 
   <releases>
+    <release version="0.7.3" date="2026-12-19">
+      <description>
+        <p>Coming back to the window while torrents are downloading no longer makes the progress bars sweep across to catch up. They show where each download has got to straight away.</p>
+      </description>
+    </release>
     <release version="0.7.2" date="2026-12-19">
       <description>
         <p>An install from the .rpm can update itself again on Fedora and other systems where rpm turns away a package without a signature. It asks for the password once, and says what went wrong if the update cannot be installed.</p>
