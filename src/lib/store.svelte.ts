@@ -798,6 +798,17 @@ class Store {
     if (this.cursor === null && ids.length) this.cursor = ids[0];
   }
 
+  /**
+   * Leaves the cursor where a drag selection ended and the shift anchor where
+   * it began. A drag that left nothing selected clears the selection.
+   */
+  settleDrag(from: number | null, to: number | null) {
+    if (this.selection.length === 0) return this.clearSelection();
+    if (to === null) return;
+    this.cursor = to;
+    this.anchor = from ?? to;
+  }
+
   clearSelection() {
     this.selection = [];
     this.cursor = null;

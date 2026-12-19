@@ -180,10 +180,11 @@ them. An `.exe` buried in a torrent is not downloaded unless you ask for it.
 
 ## Everything else
 
-**Managing.** Select many torrents with <kbd>Shift</kbd> and <kbd>Ctrl</kbd>
-click, then pause, resume, label, move, add trackers to, or remove them
-together. Removing without deleting files can be undone straight from the
-notification.
+**Managing.** Select many torrents by dragging across them, or with
+<kbd>Shift</kbd> and <kbd>Ctrl</kbd> click, then pause, resume, label, move,
+add trackers to, or remove them together. Hold <kbd>Shift</kbd> while dragging
+to add to the selection, or <kbd>Ctrl</kbd> to flip the rows you cross.
+Removing without deleting files can be undone straight from the notification.
 
 **Queue.** Download a few at a time and seed a few at a time; the rest wait
 their turn and say so in the list. Torrents you paused yourself are never

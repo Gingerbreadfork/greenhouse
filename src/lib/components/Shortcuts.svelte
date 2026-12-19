@@ -13,6 +13,8 @@
         [['↑', '↓'], 'Move through the list'],
         [['Shift', '↑', '↓'], 'Extend the selection'],
         [['Ctrl', 'A'], 'Select everything in view'],
+        [['Drag'], 'Select the torrents you drag across'],
+        [['Ctrl', 'Drag'], 'Add them to the selection, or take them out'],
         [['Esc'], 'Clear the selection, or close a panel']
       ]
     },

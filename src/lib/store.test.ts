@@ -377,6 +377,28 @@ describe('store', () => {
     expect(toggleAction([{ ...running, state: 'moving' }])).toBe('start');
   });
 
+  it('leaves the cursor where a drag ended and the anchor where it began', () => {
+    const [first, second, third] = store.visible;
+    store.selectOnly(first.id);
+    store.inspectorOpen = false;
+
+    store.selection = [second.id, third.id];
+    store.settleDrag(second.id, third.id);
+    expect(store.cursor).toBe(third.id);
+    expect(store.anchor).toBe(second.id);
+    expect(store.inspectorOpen).toBe(false);
+
+    // A drag that reached no row leaves both where they were.
+    store.settleDrag(null, null);
+    expect(store.cursor).toBe(third.id);
+
+    store.inspectorOpen = true;
+    store.selection = [];
+    store.settleDrag(null, null);
+    expect(store.cursor).toBeNull();
+    expect(store.inspectorOpen).toBe(false);
+  });
+
   it('applies a settings patch and the chrome that goes with it', async () => {
     await store.patchSettings({ accent: 'brass', compact: true });
     expect(store.settings?.accent).toBe('brass');
