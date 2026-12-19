@@ -94,6 +94,11 @@
   </keywords>
 
   <releases>
+    <release version="0.7.1" date="2026-12-19">
+      <description>
+        <p>Dragging across the list selects the torrents it crosses, so several can be paused, labelled or removed at once; Shift adds to the selection and Ctrl flips it. On Linux, dragging or double-clicking no longer selects text all over the window.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-18">
       <description>
         <p>Torrents can carry a label with its own folder and seeding limits, and the sidebar filters by label and by tracker. A torrent's files can be moved to another folder, and moving or editing trackers no longer checks the data again. The Trackers tab shows what each tracker last said, torrents none of whose trackers work are gathered under Tracker problems, and a tracker address can be replaced across many torrents at once. There is a SOCKS5 proxy setting, a second set of speed limits switched by hand or by a schedule, and remote control for Sonarr, Radarr and other tools that speak the qBittorrent Web API.</p>
