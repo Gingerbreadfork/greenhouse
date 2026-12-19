@@ -347,6 +347,7 @@
     background: var(--ground);
     font-family: var(--mono);
     font-size: 11.5px;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -422,6 +423,7 @@
   .after {
     font-family: var(--mono);
     overflow-wrap: anywhere;
+    -webkit-user-select: text;
     user-select: text;
   }
 

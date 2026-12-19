@@ -485,6 +485,7 @@
     background: transparent;
     font-size: 13.5px;
     font-weight: 600;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -634,6 +635,7 @@
     border-radius: var(--r-md);
     background: var(--ground);
     font-size: 11.5px;
+    -webkit-user-select: text;
     user-select: text;
   }
 

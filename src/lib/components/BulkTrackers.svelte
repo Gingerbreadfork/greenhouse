@@ -188,6 +188,7 @@
     font-size: 11.5px;
     line-height: 1.6;
     resize: vertical;
+    -webkit-user-select: text;
     user-select: text;
   }
 

@@ -7,6 +7,16 @@ import { prefersDark } from './lib/store.svelte';
 // later, once it has been read.
 document.documentElement.dataset.theme = prefersDark() ? 'dark' : 'light';
 
+// WebKit lets a selection that starts on unselectable text run on into text
+// that can be selected, so one is only allowed to start on selectable text.
+document.addEventListener('selectstart', (event) => {
+  const node = event.target;
+  const element = node instanceof Element ? node : node instanceof Node ? node.parentElement : null;
+  if (!element) return;
+  const style = getComputedStyle(element);
+  if ((style.userSelect || style.webkitUserSelect) === 'none') event.preventDefault();
+});
+
 const target = document.getElementById('app');
 if (!target) throw new Error('missing #app root');
 

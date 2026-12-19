@@ -174,6 +174,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -242,6 +243,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    -webkit-user-select: text;
     user-select: text;
     /* rtl clips the start of a long path; the bdi keeps the text itself ltr */
     direction: rtl;

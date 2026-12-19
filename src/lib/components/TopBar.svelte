@@ -196,6 +196,7 @@
     outline: none;
     color: var(--ink);
     font-size: 12.5px;
+    -webkit-user-select: text;
     user-select: text;
   }
 

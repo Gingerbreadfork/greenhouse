@@ -412,6 +412,7 @@
     line-height: 1.4;
     max-height: 3.4em;
     overflow: hidden;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -600,6 +601,7 @@
     border-radius: var(--r-md);
     background: var(--ground);
     font-size: 12px;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -705,6 +707,7 @@
     font-weight: 600;
     color: var(--alarm);
     overflow-wrap: anywhere;
+    -webkit-user-select: text;
     user-select: text;
   }
 

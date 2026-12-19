@@ -10,7 +10,9 @@ export default mergeConfig(
     test: {
       environment: 'jsdom',
       include: ['src/**/*.test.ts'],
-      setupFiles: ['./src/test-setup.ts']
+      setupFiles: ['./src/test-setup.ts'],
+      // Stylesheets are left unread, except where a test reads one as text.
+      css: { include: [/\.css\?raw$/] }
     }
   })
 );

@@ -504,6 +504,7 @@
     border-radius: var(--r-md);
     background: var(--ground);
     font-size: 12.5px;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -555,6 +556,7 @@
     font-size: 11.5px;
     line-height: 1.6;
     resize: vertical;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -610,6 +612,7 @@
     border-radius: var(--r-md);
     background: var(--ground);
     font-size: 12px;
+    -webkit-user-select: text;
     user-select: text;
   }
 

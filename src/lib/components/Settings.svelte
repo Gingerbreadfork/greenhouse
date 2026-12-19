@@ -1360,6 +1360,7 @@
 
   .path.address {
     font-variant-numeric: tabular-nums;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -1413,6 +1414,7 @@
     text-align: right;
     font-size: 12.5px;
     font-variant-numeric: tabular-nums;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -1464,6 +1466,7 @@
     border-radius: var(--r-md);
     background: var(--ground);
     font-size: 12px;
+    -webkit-user-select: text;
     user-select: text;
   }
 

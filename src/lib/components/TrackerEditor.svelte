@@ -292,6 +292,7 @@
     font-weight: 600;
     color: var(--alarm);
     overflow-wrap: anywhere;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -330,6 +331,7 @@
     font-size: 11px;
     line-height: 1.6;
     resize: vertical;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -387,7 +389,7 @@
   .working .mark { color: var(--flow); }
   .rejected .mark, .silent .mark { color: var(--alarm); }
 
-  .said { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: text; }
+  .said { flex: 1; min-width: 0; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
   .working .outcome { color: var(--ink-dim); }
   .rejected .outcome { color: var(--alarm); }
   .counts::before { content: ' · '; }
