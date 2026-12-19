@@ -253,6 +253,9 @@
     transition: width 900ms linear;
   }
 
+  /* Progress made while the window was not drawn lands at once. */
+  :global(:root[data-catchup]) .fill { transition: none; }
+
   .row.checking .fill {
     border-right-color: var(--flow-deep);
     box-shadow: none;

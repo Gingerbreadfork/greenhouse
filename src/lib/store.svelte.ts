@@ -1,5 +1,6 @@
 import { listen } from '@tauri-apps/api/event';
 import { api } from './api';
+import { catchUpMarker } from './catchup';
 import { NO_LABEL, trackerHostKey } from './labels';
 import { nextChange, pairText } from './limits';
 import { checkForUpdate, relaunch, type UpdateHandle } from './updates';
@@ -103,6 +104,7 @@ class Store {
   updateError = $state('');
   updateCheckedAt = $state<number | null>(null);
   private updateTimer: ReturnType<typeof setInterval> | null = null;
+  private markCatchUp = catchUpMarker();
 
   torrents = $state.raw<TorrentRow[]>([]);
   pending = $state.raw<PendingAdd[]>([]);
@@ -461,6 +463,7 @@ class Store {
     }>(
       'greenhouse://tick',
       (event) => {
+        this.markCatchUp();
         this.take(event.payload.torrents);
         this.pending = event.payload.pending;
         this.session = event.payload.session;
