@@ -22,6 +22,7 @@ mod stream;
 mod torrentsrc;
 mod trackercheck;
 mod trackeredit;
+mod update;
 mod watch;
 
 use std::collections::HashMap;
@@ -177,6 +178,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            update::install_rpm_update,
             commands::bootstrap,
             commands::take_launch_arguments,
             commands::quit,

@@ -3,7 +3,7 @@ import pkg from '../../package.json';
 import { api } from './api';
 import { NO_LABEL } from './labels';
 import { store, toggleAction } from './store.svelte';
-import { listeners, MOVE_TAKES } from '../../preview/mocks/core';
+import { listeners, MOVE_TAKES, packaged } from '../../preview/mocks/core';
 import { restarts } from '../../preview/mocks/process';
 import { installed, offer } from '../../preview/mocks/updater';
 
@@ -525,6 +525,19 @@ describe('updates', () => {
     await store.checkForUpdate();
     expect(installed).toEqual(['9.9.9', '9.9.10']);
     expect(restarts.count).toBe(2);
+  });
+
+  it('installs an rpm itself, and leaves the updater out of it', async () => {
+    await store.patchSettings({ install_updates: false });
+    packaged.rpm = true;
+    offer('9.9.11');
+    await store.checkForUpdate();
+    await store.installUpdate();
+    packaged.rpm = false;
+
+    expect(packaged.installs).toBe(1);
+    expect(installed).toEqual(['9.9.9', '9.9.10']);
+    expect(restarts.count).toBe(3);
   });
 
   it('says so when a check by hand finds nothing', async () => {

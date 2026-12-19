@@ -266,6 +266,14 @@ function isIn(t: { name: string; output_folder: string }, folder: string): boole
   return t.output_folder === folder || t.output_folder === `${folder}/${t.name}`;
 }
 
+/** Set to pretend Greenhouse was installed from an rpm, which it updates itself. */
+export const packaged = { rpm: false, installs: 0 };
+
+/** Stands in for the channel a command reports progress on. */
+export class Channel<T> {
+  constructor(public onmessage: (message: T) => void = () => {}) {}
+}
+
 export async function invoke<T>(cmd: string, args?: Record<string, any>): Promise<T> {
   if (slow && (cmd === 'bootstrap' || cmd === 'list_torrents')) await delay(2500);
   switch (cmd) {
@@ -318,6 +326,11 @@ export async function invoke<T>(cmd: string, args?: Record<string, any>): Promis
         loaded_at: null,
         bytes: 4_812_330
       } as T;
+    case 'install_rpm_update':
+      if (!packaged.rpm) return false as T;
+      args?.onProgress.onmessage(1);
+      packaged.installs += 1;
+      return true as T;
     case 'quit':
       return undefined as T;
     case 'restart_engine':

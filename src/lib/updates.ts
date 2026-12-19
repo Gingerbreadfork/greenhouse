@@ -1,3 +1,4 @@
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { check } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
 
@@ -19,6 +20,10 @@ export async function checkForUpdate(): Promise<UpdateHandle | null> {
     notes: update.body ?? '',
     date: update.date ?? null,
     async install(onProgress) {
+      // An rpm is installed by Greenhouse itself, which then answers true.
+      const progress = new Channel<number>(onProgress);
+      if (await invoke<boolean>('install_rpm_update', { onProgress: progress })) return;
+
       let total = 0;
       let got = 0;
       await update.downloadAndInstall((event) => {
